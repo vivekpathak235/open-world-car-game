@@ -42,7 +42,18 @@
       return r.text();
     });
   }
-  Promise.all([getText(GAME, 'game'), getText('career.js', 'career')]).then(function (res) {
+  /* the module may be stored under a prefixed name by the upload flow */
+  function getCareer() {
+    var names = ['career.js', '1-career.js', '2-career.js', '3-career.js'];
+    var i = 0;
+    function next() {
+      if (i >= names.length) throw new Error('career module not found');
+      var n = names[i++];
+      return getText(n, 'career').catch(next);
+    }
+    return next();
+  }
+  Promise.all([getText(GAME, 'game'), getCareer()]).then(function (res) {
     var html = res[0], career = res[1];
     if (html.indexOf('MOUNTAIN KING LEVELS MODULE') < 0) throw new Error('unexpected game build');
     if (career.indexOf('MOUNTAIN KING - CAREER MODE') < 0) throw new Error('career module missing');
