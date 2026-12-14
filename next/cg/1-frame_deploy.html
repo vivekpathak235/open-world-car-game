@@ -1,0 +1,70 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>MK cold-load to control</title>
+<style>body{margin:0;font:14px/1.4 system-ui;background:#0b1418;color:#dfeef2}
+#out{padding:8px 12px;white-space:pre;font-variant-numeric:tabular-nums}
+iframe{width:100%;height:760px;border:0;background:#000;display:block}</style></head>
+<body>
+<pre id="out">measuring…</pre>
+<script>
+var t0 = performance.now();
+var log = [];
+var f = document.createElement('iframe');
+f.src = '1-index.html?measure=1';
+document.body.appendChild(f);
+
+function ms(){ return Math.round(performance.now() - t0); }
+function say(k, v){ log.push(k + '=' + v); document.getElementById('out').textContent = log.join('\n'); }
+function key(w, type, code){
+  var e = new w.KeyboardEvent(type, {code: code, key: code.replace('Key','').toLowerCase(), bubbles: true});
+  w.dispatchEvent(e); w.document.dispatchEvent(e);
+}
+
+var stage = 0, startPos = null, tPlay = 0, tKey = 0;
+var iv = setInterval(function(){
+  var w = f.contentWindow, d = f.contentDocument;
+  if(!w || !d) return;
+  var ld = d.getElementById('loading');
+  var g = w.__game;
+  var menu = d.getElementById('mk-menu');
+
+  if(stage === 0 && ld && ld.classList.contains('done')){
+    say('playable', ms());
+    say('canvases', d.querySelectorAll('canvas').length);
+    stage = 1;
+    // wait for the level module to wire its handlers, then click PLAY like a player
+    setTimeout(function(){
+      var btn = d.getElementById('mk-play');
+      if(btn){ btn.click(); say('play_clicked', ms()); }
+      setTimeout(function(){
+        if(menu && menu.classList.contains('show')){ if(btn){ btn.click(); say('play_clicked_retry', ms()); } }
+        say('menu_after_click', menu ? menu.className : 'none');
+        try{ if(g && g.carModel) startPos = g.carModel.root.position.clone(); }catch(e){}
+        key(w, 'keydown', 'KeyW');
+        tKey = ms(); say('throttle_down', tKey);
+        stage = 3;
+      }, 600);
+    }, 600);
+    return;
+  }
+
+  if(stage === 3 && g && g.carModel && startPos){
+    var p = g.carModel.root.position;
+    var d2 = Math.hypot(p.x-startPos.x, p.z-startPos.z);
+    var speedEl = d.getElementById('speed');
+    var speed = speedEl ? parseFloat(speedEl.textContent) || 0 : 0;
+    if(d2 > 0.5 || speed > 1){
+      say('moved_metres', Math.round(d2*10)/10);
+      say('speed_kmh', speed);
+      say('CONTROL_AT', ms());
+      var hud = d.getElementById('mk-top');
+      say('hud_top', hud ? (hud.textContent||'').replace(/\s+/g,' ').trim().slice(0,90) : 'none');
+      say('menu_visible', menu ? menu.className : 'none');
+      stage = 4;
+      clearInterval(iv);
+    }
+  }
+  if(stage > 0 && stage < 4 && ms() > 45000){ say('TIMEOUT_stage', stage); clearInterval(iv); }
+}, 100);
+setTimeout(function(){ if(stage < 4){ say('TIMEOUT', stage); clearInterval(iv); } }, 60000);
+</script>
+</body></html>
