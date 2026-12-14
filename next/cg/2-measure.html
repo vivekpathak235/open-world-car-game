@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mountain King load measure</title>
+<style>body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#101619;color:#dfeef2}
+#out{padding:10px 14px;white-space:pre;font-variant-numeric:tabular-nums}
+iframe{display:block;width:100%;height:620px;border:0;background:#000}</style>
+</head>
+<body>
+<pre id="out">measuring…</pre>
+<script>
+var t0=performance.now();
+var f=document.createElement('iframe');
+f.src='1-index.html?measure='+Date.now();
+document.body.appendChild(f);
+var iv=setInterval(function(){
+  try{
+    var d=f.contentDocument, w=f.contentWindow;
+    if(!d||!w) return;
+    var l=d.getElementById('loading');
+    if(l && l.classList.contains('done')){
+      clearInterval(iv);
+      var ms=Math.round(performance.now()-t0);
+      var nav=(w.performance.getEntriesByType('navigation')[0])||{};
+      var res=(w.performance.getEntriesByType('resource')||[]).map(function(r){return r.name.split('/').pop().slice(0,28)+' '+Math.round(r.duration)+'ms enc='+r.encodedBodySize;});
+      document.getElementById('out').textContent='PLAYABLE_MS='+ms+'\nIFRAME_DCL='+Math.round(nav.domContentLoadedEventEnd||0)+'\nIFRAME_LOAD='+Math.round(nav.loadEventEnd||0)+'\nTRANSFER='+(nav.transferSize||0)+'\nRES='+res.join(' | ');
+    }
+  }catch(e){}
+},50);
+setTimeout(function(){ if(iv){ clearInterval(iv); document.getElementById('out').textContent='TIMEOUT after 60s'; } },60000);
+</script>
+</body>
+</html>
