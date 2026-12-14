@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#0b1418" />
+<link rel="icon" href="data:," />
+<title>Mountain King - Career</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b1418;color:#cfe9ee;
+    font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  #cg-boot{position:fixed;inset:0;display:grid;place-items:center;padding:24px;text-align:center}
+  #cg-boot .t{font:800 16px/1.2 system-ui;letter-spacing:.22em;color:#fff}
+  #cg-boot .m{margin-top:10px;font-size:12px;letter-spacing:.08em;color:#8fb0b8}
+  #cg-boot .b{margin:16px auto 0;width:180px;height:4px;border-radius:99px;background:#1b2c33;overflow:hidden}
+  #cg-boot .b i{display:block;height:100%;width:30%;border-radius:99px;background:#ffb020;
+    animation:cgslide 1.1s ease-in-out infinite}
+  @keyframes cgslide{0%{margin-left:-30%}100%{margin-left:100%}}
+</style>
+</head>
+<body>
+<div id="cg-boot"><div>
+  <div class="t">MOUNTAIN KING</div>
+  <div class="m" id="cg-boot-msg">Loading career mode&hellip;</div>
+  <div class="b"><i></i></div>
+</div></div>
+<script>
+/* Career staging loader.
+   Loads the live game build, splices the career module into the game's own
+   module scope and starts it. Nothing here touches the live site. */
+(function () {
+  var msg = document.getElementById('cg-boot-msg');
+  var GAME = '../../1-index.html';
+  var fail = function (e) {
+    msg.innerHTML = 'Could not load career mode: ' + (e && e.message ? e.message : e) +
+      '<br><span style="color:#7fa0a7">The game build it depends on may have changed.</span>';
+    document.title = 'CAREER LOAD FAIL';
+  };
+  function getText(url, label) {
+    return fetch(url, { credentials: 'same-origin' }).then(function (r) {
+      if (!r.ok) throw new Error(label + ' ' + r.status);
+      return r.text();
+    });
+  }
+  Promise.all([getText(GAME, 'game'), getText('career.js', 'career')]).then(function (res) {
+    var html = res[0], career = res[1];
+    if (html.indexOf('MOUNTAIN KING LEVELS MODULE') < 0) throw new Error('unexpected game build');
+    if (career.indexOf('MOUNTAIN KING - CAREER MODE') < 0) throw new Error('career module missing');
+
+    /* 1. expose the sandbox's free-roam entry point */
+    var hook = 'M.exitToMenu = openMenu;';
+    if (html.indexOf(hook) >= 0) {
+      html = html.replace(hook, hook +
+        ' M.startFreeRoam = startFreeRoam; M.setDrivingPaused = setDrivingPaused;');
+    }
+
+    /* 2. career mode owns the start menu */
+    var boot = '    } else {\n      openMenu();\n    }';
+    if (html.indexOf(boot) >= 0) {
+      html = html.replace(boot, '    } else {\n      /* career module owns the start menu */\n    }');
+    }
+
+    /* 3. splice the career module inside the game's module script */
+    var CLOSE = '<' + '/script>';
+    var closes = [], i = -1;
+    while ((i = html.indexOf(CLOSE, i + 1)) >= 0) closes.push(i);
+    if (closes.length < 3) throw new Error('unexpected script layout');
+    var at = closes[1];
+    if (html.slice(at - 40, at).indexOf('})();') < 0) throw new Error('unexpected module tail');
+    html = html.slice(0, at) + '\n/* ===== career mode module ===== */\n' + career + '\n' + html.slice(at);
+
+    document.open();
+    document.write(html);
+    document.close();
+  }).catch(fail);
+})();
+</script>
+</body>
+</html>
