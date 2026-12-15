@@ -1,0 +1,69 @@
+<!doctype html><html><head><meta charset="utf-8"><title>mk measure</title>
+<style>body{margin:0;font:13px/1.4 system-ui;background:#0b1418;color:#dfeef2}#out{padding:6px 10px;white-space:pre}iframe{width:1280px;height:740px;border:0;background:#000;display:block}</style></head>
+<body><pre id="out">starting</pre><iframe id="f"></iframe>
+<script>
+var q=new URLSearchParams(location.search);
+var out=document.getElementById('out'), f=document.getElementById('f');
+var R={}; var t0=0;
+window.__R=R;
+function log(k,v){ R[k]=v; out.textContent=JSON.stringify(R); }
+function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+function now(){ return performance.now(); }
+function d(){ try{ return f.contentDocument; }catch(e){ return null; } }
+function w(){ try{ return f.contentWindow; }catch(e){ return null; } }
+function gaps(){
+  // main-thread stall tracker: parent rAF sampling
+  var last=now(), G=[];
+  function tick(){ var t=now(); var g=t-last; last=t; if(g>150) G.push(Math.round(g)); requestAnimationFrame(tick); }
+  requestAnimationFrame(tick);
+  return G;
+}
+async function main(){ try{ await run(); }catch(e){ log('error',String(e&&e.stack||e)); } document.title='DONE'; }
+async function run(){
+  var G=gaps();
+  t0=now();
+  f.src='/next/cg/1-precompile.html?m='+Date.now();
+  var readyAt=null, menuAt=null;
+  for(var i=0;i<1200;i++){
+    var doc=d();
+    if(doc){
+      var ld=doc.getElementById('loading');
+      if(ld&&ld.classList.contains('done')&&readyAt===null){ readyAt=now()-t0; log('worldReady',Math.round(readyAt)); }
+      if(readyAt!==null&&doc.getElementById('mk-play')){ menuAt=now()-t0; break; }
+    }
+    await sleep(25);
+  }
+  log('menuReady',menuAt===null?null:Math.round(menuAt));
+  if(menuAt===null){ log('error','never ready'); return; }
+  var doc=d(), win=w();
+  var mo=doc.querySelector('.mk-overlay.show'); log('menuBefore',mo?mo.className:'none');
+  G.length=0;
+  doc.getElementById('mk-play').click(); log('playClicked',Math.round(now()-t0));
+  await sleep(100);
+  function key(type,code,k){ doc.dispatchEvent(new win.KeyboardEvent(type,{code:code,key:k,bubbles:true,cancelable:true})); }
+  key('keydown','KeyW','w'); log('throttleDown',Math.round(now()-t0));
+  var g=null,startPos=null,controlAt=null,maxSpeed=0,last=null;
+  for(var i=0;i<900;i++){
+    g=win.__game;
+    if(g&&g.debugState){
+      var st=g.debugState();
+      if(!startPos) startPos={x:st.pos.x,z:st.pos.z};
+      maxSpeed=Math.max(maxSpeed,Math.abs(st.speedKmh||0));
+      var moved=Math.hypot(st.pos.x-startPos.x,st.pos.z-startPos.z);
+      last={speed:Math.round(st.speedKmh*10)/10,moved:Math.round(moved*100)/100,paused:st.drivingPaused};
+      if(controlAt===null&&(Math.abs(st.speedKmh||0)>3||moved>0.5)){ controlAt=now()-t0; log('controlAt',Math.round(controlAt)); }
+      if(controlAt!==null&&now()-t0>controlAt+4000) break;
+    }
+    await sleep(50);
+  }
+  log('lastState',last); log('maxSpeed',Math.round(maxSpeed*10)/10);
+  log('stallsAfterPlay',G.slice(0,6)); log('stallTotal',G.reduce(function(a,b){return a+b;},0));
+  g=win.__game;
+  if(g&&g.debugState){ var s2=g.debugState(); log('distMoved',Math.round(Math.hypot(s2.pos.x-startPos.x,s2.pos.z-startPos.z)*10)/10); log('speedEnd',Math.round(s2.speedKmh*10)/10); }
+  log('hud',(doc.getElementById('mk-lvl')||{}).textContent);
+  log('frames',g?g.frames:null);
+  log('programs',(g&&g.renderer&&g.renderer.info)?g.renderer.info.programs.length:null);
+  log('precompiled',!!(win.__mkLevels&&win.__mkLevels.precompiled));
+}
+main();
+</script></body></html>
