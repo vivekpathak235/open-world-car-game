@@ -1836,8 +1836,13 @@ var CG_HERO = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAgAAAQABAAD/4gHYSUNDX1BST0
         st = g.debugState();
       }
     }
-        M.resets++;
-        if (cfg.t === 'nr') { failMission('RESET - RUN OVER'); return; }
+
+    // altitude: count the height actually gained along the route (climb missions)
+    if (M.lastAlt == null) M.lastAlt = st.pos.y;
+    var dAlt = st.pos.y - M.lastAlt;
+    if (dAlt > 0 && dAlt < 15) M.climb = (M.climb || 0) + dAlt;
+    M.lastAlt = st.pos.y;
+
     var sp = Math.hypot(st.vel.x, st.vel.z);
     if (M.lastSpeed != null && dt > 0.001) {
       var drop = M.lastSpeed - sp;
