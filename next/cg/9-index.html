@@ -8947,7 +8947,7 @@ var CG_HERO = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAgAAAQABAAD/4gHYSUNDX1BST0
     fsBtn.setAttribute('aria-label', 'Fullscreen');
     fsBtn.title = 'Fullscreen';
     fsBtn.addEventListener('click', toggleFullscreen);
-    document.body.appendChild(fsBtn);
+    /* CrazyGames build: custom in-game fullscreen button removed - the portal provides fullscreen (their gameplay requirements prohibit a custom one). */
     M.ui.fs = fsBtn;
 
     var hub = el('div', 'cg-hub', 'cg-overlay');
@@ -10433,8 +10433,25 @@ setInterval(apply,1000)})();
       return true;
     }catch(e){ return false; }
   }
+  function menuReady(){
+    /* true once the game is loaded AND a menu the player can click is on screen */
+    try{
+      if(!window.__game || !window.__game.debugState) return false;
+      if(!window.__game.debugState().ready) return false;
+      var m=document.getElementById("mk-menu");
+      if(m && m.classList.contains("show")) return true;
+      var h=document.getElementById("cg-hub");
+      if(h && h.classList.contains("show")) return true;
+      return !!document.querySelector(".cg-overlay.show");
+    }catch(e){ return false; }
+  }
   function watchPlay(){
-    setInterval(function(){ if(isPlaying()) start(); else stop(); }, 400);
+    setInterval(function(){
+      /* loading ends when the game is loaded and its menu is interactive,
+         not when the player presses PLAY - that is gameplayStart's job. */
+      if(!loadStopped && menuReady()){ loadStopped=true; call("loadingStop"); }
+      if(isPlaying()) start(); else stop();
+    }, 400);
   }
   function initSdk(){
     if(initStarted) return; initStarted=true;
