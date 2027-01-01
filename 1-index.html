@@ -7982,12 +7982,15 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   try { force = new URLSearchParams(location.search).get('hdri'); } catch (e) {}
   if (force === 'off') { S.state = 'off-by-flag'; }
 
-  function isHigh () {
+  /* Medium and above: HDRI is the normal look, Low is the escape hatch for a
+     weak phone. The default quality is left exactly as the game sets it. */
+  function isOn () {
     if (force === 'on') return true;
     if (force === 'off') return false;
     var q = game && game.quality;
-    if (typeof q === 'number') return q >= 2;
-    return String(q).toLowerCase() === 'high';
+    if (typeof q === 'number') return q >= 1;
+    var s = String(q).toLowerCase();
+    return s === 'medium' || s === 'high';
   }
 
   function loadSky () {
@@ -8084,7 +8087,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     if (force === 'off') return;
     loadSky().then(function () {
       S.quality = String(game.quality);
-      if (isHigh()) apply();
+      if (isOn()) apply();
       else S.state = 'gated:' + S.quality;
     }).catch(function (e) { S.state = 'load-failed'; S.error = String(e && e.message || e); });
 
@@ -8094,7 +8097,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
       if (!game || !game.scene) return;
       S.quality = String(game.quality);
       if (force === 'off') return;
-      if (isHigh()) {
+      if (isOn()) {
         if (!S.applied && tex) apply();
         if (S.applied && (S.materials || 0) === 0) paint();
       } else if (S.applied) {
