@@ -7955,6 +7955,156 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   }, 300);
 })();
 
+
+/* Mountain King - HDRI environment lighting (hdri-env-v1)
+ *
+ * Runs inside the bundle scope so it can use three's PMREMGenerator (class wD).
+ * Loads a small equirectangular sky (WebP, 1024x512, ~17 KB, CC0 Poly Haven
+ * "Kloofendal 48d Partly Cloudy (Pure Sky)"), prefilters it once for roughness
+ * and uses it as scene.environment, so reflections and ambient light come from
+ * a real sky with cloud and sun structure instead of a flat gradient.
+ *
+ * The directional light is untouched, so shadows still come from the same sun
+ * the scene already used. Gated on the High quality setting: below High the
+ * game keeps the environment it renders itself, and switching quality takes
+ * effect within a couple of seconds without a reload.
+ */
+(function mkHdriEnv () {
+  'use strict';
+  var S = window.__hdri = { state: 'idle', applied: false, ms: null, error: null, size: null, quality: null };
+  var PMREM = (typeof wD === 'function') ? wD : null;
+  if (!PMREM) { S.state = 'unavailable'; return; }
+
+  var FILE = 'hdri-sky.webp';
+  var game = null, original = null, target = null, gen = null, tex = null, loaded = null;
+
+  var force = null;
+  try { force = new URLSearchParams(location.search).get('hdri'); } catch (e) {}
+  if (force === 'off') { S.state = 'off-by-flag'; }
+
+  function isHigh () {
+    if (force === 'on') return true;
+    if (force === 'off') return false;
+    var q = game && game.quality;
+    if (typeof q === 'number') return q >= 2;
+    return String(q).toLowerCase() === 'high';
+  }
+
+  function loadSky () {
+    if (loaded) return loaded;
+    loaded = new Promise(function (resolve, reject) {
+      var img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = function () {
+        try {
+          var T = original && original.constructor;
+          if (!T) return reject(new Error('no texture ctor'));
+          tex = new T(img);
+          tex.mapping = 303;              /* EquirectangularReflectionMapping */
+          tex.colorSpace = 'srgb';
+          tex.needsUpdate = true;
+          resolve(tex);
+        } catch (e) { reject(e); }
+      };
+      img.onerror = function () { reject(new Error('sky image failed')); };
+      img.src = FILE;
+    });
+    return loaded;
+  }
+
+  function apply () {
+    if (S.applied || !game || !tex) return S.applied;
+    try {
+      var t0 = performance.now();
+      if (!gen) gen = new PMREM(game.renderer);
+      var prevRT = game.renderer.getRenderTarget();
+      var prevFace = game.renderer.getActiveCubeFace ? game.renderer.getActiveCubeFace() : 0;
+      target = gen.fromEquirectangular(tex);
+      game.renderer.setRenderTarget(prevRT, prevFace);
+      if (!target || !target.texture) { S.state = 'failed'; return false; }
+      S.size = target.width + 'x' + target.height;
+      S.ms = Math.round(performance.now() - t0);
+      S.applied = true;
+      S.state = 'applied';
+      return true;
+    } catch (e) {
+      S.state = 'error';
+      S.error = String(e && e.message || e);
+      return false;
+    }
+  }
+
+  /* the sky goes on the car's own materials: the game owns scene.environment
+     and rewrites it, and swapping that global recompiles every shader */
+  function paint () {
+    if (!target || !game) return 0;
+    var car = null, n = 0;
+    game.scene.traverse(function (o) { if (!car && o.name === 'car') car = o; });
+    if (!car) return 0;
+    car.traverse(function (o) {
+      if (!o.isMesh || !o.material) return;
+      var m = o.material;
+      if (m.envMapIntensity === undefined) return;
+      if (m.envMap === target.texture) return;
+      m.envMap = target.texture;
+      m.needsUpdate = true;
+      n++;
+    });
+    if (n) { S.materials = (S.materials || 0) + n; S.state = 'applied'; }
+    return n;
+  }
+  S.paint = paint;
+
+  function revert () {
+    if (!S.applied || !game) return;
+    var car = null;
+    game.scene.traverse(function (o) { if (!car && o.name === 'car') car = o; });
+    if (car) car.traverse(function (o) {
+      if (o.isMesh && o.material && o.material.envMap) {
+        o.material.envMap = null;
+        o.material.needsUpdate = true;
+      }
+    });
+    S.applied = false;
+    S.state = 'reverted';
+  }
+
+  S.apply = apply;
+  S.revert = revert;
+
+  var tries = 0;
+  var boot = setInterval(function () {
+    tries++;
+    var g = window.__game;
+    if (!g || !g.scene || !g.renderer) { if (tries > 150) clearInterval(boot); return; }
+    var env = g.scene.environment;
+    if (!env || !env.isCubeTexture) { if (tries > 150) clearInterval(boot); return; }
+    clearInterval(boot);
+    game = g; original = env; S.state = 'loaded';
+    if (force === 'off') return;
+    loadSky().then(function () {
+      S.quality = String(game.quality);
+      if (isHigh()) apply();
+      else S.state = 'gated:' + S.quality;
+    }).catch(function (e) { S.state = 'load-failed'; S.error = String(e && e.message || e); });
+
+    /* follow the quality setting, and put the sky back if the game rebuilds
+       its own environment */
+    setInterval(function () {
+      if (!game || !game.scene) return;
+      S.quality = String(game.quality);
+      if (force === 'off') return;
+      if (isHigh()) {
+        if (!S.applied && tex) apply();
+        if (S.applied && (S.materials || 0) === 0) paint();
+      } else if (S.applied) {
+        revert();
+        S.state = 'gated:' + S.quality;
+      }
+    }, 1500);
+  }, 250);
+})();
+
 </script>
     <style>#mini-map{box-sizing:content-box;position:fixed;left:max(12px,env(safe-area-inset-left));top:50px;width:112px;height:132px;padding:0;border:2px solid #cad7c7;border-radius:9px;overflow:hidden;background:#243b36;color:#fff;z-index:9;touch-action:manipulation;box-shadow:0 3px 12px #14251b65;cursor:pointer}#mini-map canvas{position:static;display:block;width:112px;height:112px;max-width:none;pointer-events:none}#mini-map .map-player{position:absolute;left:56px;top:56px;display:block;width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-bottom:15px solid #ffdd75;filter:drop-shadow(0 1px 2px #10231a);transform-origin:50% 50%;pointer-events:none}#mini-map .map-north{position:absolute;left:7px;top:3px;font:700 11px system-ui;text-shadow:0 1px 3px #14251b}#mini-map .map-caption{display:block;height:20px;background:#243b36;font:600 10px/20px system-ui;letter-spacing:.06em}.has-minimap #touch .reset{left:136px;top:52px;width:44px;height:44px}.has-minimap #stamp{left:144px;max-width:calc(100vw - 460px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#staging-map-tools{position:fixed;left:190px;top:57px;z-index:10;font:12px system-ui;color:#f5f5e8}#staging-map-tools>summary{list-style:none;border:1px solid #a6bead;border-radius:5px;padding:7px 10px;background:#243b36e8;cursor:pointer;min-height:18px}#staging-map-tools>summary:after{content:" ▾"}#staging-map-tools[open]>summary:after{content:" ▴"}#staging-map-tools #map-phase-note{position:absolute!important;left:-54px!important;top:46px!important;transform:none!important;width:min(340px,calc(100vw - 160px))!important;max-width:none!important;max-height:65vh;overflow:auto;box-sizing:border-box;padding:10px!important;background:#15231df5!important}#staging-map-tools select{max-width:100%}#world-map{padding:14px;border:1px solid #7f9b87;border-radius:12px;background:#1b302a;color:#f4f4df;max-width:calc(100vw - 24px);max-height:calc(100dvh - 20px);box-sizing:border-box;font:13px system-ui;overflow:hidden;box-shadow:0 8px 50px #081810b0}#world-map::backdrop{background:#10221de8}#world-map header{display:flex;align-items:center;justify-content:space-between;gap:20px}#world-map h2{font-size:20px;margin:1px 0 0}#world-map small{font-size:9px;letter-spacing:.1em;color:#b2c4ae}#world-map button{font:600 12px system-ui;min-width:60px;min-height:44px;border:1px solid #91a58c;border-radius:5px;background:#314b3d;color:#fff;padding:6px 10px}#world-map canvas{position:static;display:block;border-radius:5px;border:1px solid #78917c;max-width:100%;object-fit:contain}#world-map .map-pause-note{font-size:11px;margin:4px 0 8px;color:#d4d9bd}#world-map .map-coordinates{display:inline-block;margin:6px 10px 0 0;font-size:11px;font-variant-numeric:tabular-nums}#world-map .map-legend{display:inline-block;font-size:11px;margin:6px 0 0;color:#dbdfc8}@media(max-width:700px){.has-minimap #stamp{display:none}}@media(max-height:450px){#world-map{padding:9px}#world-map h2{font-size:17px}#world-map .map-pause-note{margin:0 0 4px}#world-map .map-coordinates,#world-map .map-legend{margin-top:4px}}#debugpanel{top:142px}@media(max-width:700px){#stamp{display:none}#map-phase-note{top:46px!important;left:calc(50% + 30px)!important;width:300px;max-width:calc(100vw - 104px)!important}#debugpanel{top:160px}}html,body{margin:0;height:100%;overflow:hidden;background:#8fa7b8;font-family:system-ui,Segoe UI,Roboto,sans-serif;color:#fff;user-select:none;-webkit-user-select:none;touch-action:none}#app,#app canvas{position:fixed;inset:0;width:100%;height:100%;display:block}#loading{position:fixed;inset:0;display:grid;place-items:center;background:#1b2530;color:#cfd8e0;font-size:18px;letter-spacing:.08em;z-index:10;transition:opacity .5s}#loading.done{opacity:0;pointer-events:none}#hud{position:fixed;inset:0;pointer-events:none;z-index:5}.speedo{position:absolute;right:28px;bottom:22px;width:220px;height:140px;text-shadow:0 1px 6px rgba(0,0,0,.55)}.speedo svg{width:100%;height:auto;display:block}.speedo path{fill:none;stroke-width:10;stroke-linecap:round}.speedo .track{stroke:#ffffff38}.speedo .fill{stroke:#ffd24a;transition:stroke-dashoffset .08s linear}.speedo .readout{position:absolute;left:0;right:0;top:38px;text-align:center;line-height:1}.speedo #speed{font-size:52px;font-weight:700;font-variant-numeric:tabular-nums}.speedo small{display:block;font-size:13px;opacity:.8;margin-top:4px;letter-spacing:.12em}#gear{position:absolute;left:50%;bottom:0;transform:translate(-50%);font-size:20px;font-weight:700;padding:0 12px;border-radius:6px;background:#00000059}#gear[data-gear=R]{color:#ff7a6a}.hint{position:absolute;left:50%;bottom:14px;transform:translate(-50%);font-size:13px;padding:7px 14px;border-radius:999px;background:#0a101680;backdrop-filter:blur(4px);white-space:nowrap;opacity:.9}.topright{position:absolute;top:12px;right:14px;display:flex;gap:12px;align-items:center;font-size:13px;pointer-events:auto;text-shadow:0 1px 4px rgba(0,0,0,.6)}.topright select{background:#0a101699;color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:6px;padding:3px 6px;font-size:13px}#touch{position:fixed;inset:0;pointer-events:none;z-index:6}#touch .pad{position:absolute;bottom:24px;display:flex;gap:14px}#touch .pad.left{left:22px}#touch .pad.right{right:22px;bottom:150px;flex-direction:column}#touch button{pointer-events:auto;width:86px;height:86px;border-radius:50%;border:2px solid rgba(255,255,255,.5);background:#141e2873;color:#fff;font-size:16px;font-weight:700;touch-action:none}#touch button.on{background:#ffd24a8c}#touch .reset{position:absolute;left:22px;top:60px;width:48px;height:48px}@media(pointer:coarse){.hint{display:none}.speedo{right:16px;bottom:10px;transform:scale(.8);transform-origin:bottom right}}.topright button{background:#0a101699;color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:6px;padding:3px 10px;font-size:13px;cursor:pointer}.topright button:hover{background:#0a1016cc}#stamp{position:fixed;left:12px;top:10px;z-index:7;font-size:11px;line-height:1.35;padding:4px 9px;border-radius:6px;background:#963c0a9e;color:#fff;pointer-events:none;text-shadow:0 1px 3px rgba(0,0,0,.5);letter-spacing:.02em}#stamp b{letter-spacing:.06em}@media(max-width:700px){#stamp{top:46px;max-width:70vw;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#stamp br,#stamp .l2{display:none}.topright{font-size:12px;gap:8px}#touch .reset{top:116px}}#debugpanel{position:fixed;left:12px;top:58px;z-index:8;margin:0;padding:8px 10px;border-radius:8px;background:#080c12c7;color:#d8f0d0;font:12px/1.35 ui-monospace,Consolas,Courier New,monospace;pointer-events:none;white-space:pre;max-width:46ch}
 
