@@ -8146,6 +8146,9 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     return;
   }
 
+  var CONVERT = 2;
+  try { if (new URLSearchParams(location.search).get('post') === 'raw') CONVERT = 0; } catch (e) {}
+
   var THRESHOLD = 0.99;      /* only the very brightest pixels: painted white must not glow */
   var STRENGTH = 0.12;
   var DOWN = 8;                      /* bloom resolution divisor */
@@ -8200,24 +8203,9 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   ].join('\n');
 
   var COMPOSITE = [
-    'uniform sampler2D tScene; uniform sampler2D tBloom; uniform float strength; uniform float exposure; varying vec2 vUv;',
-    'vec3 aces(vec3 x){',
-    '  x *= exposure;',
-    '  const mat3 IN = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);',
-    '  const mat3 OUT = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);',
-    '  vec3 v = IN * x;',
-    '  vec3 a = v * (v + 0.0245786) - 0.000090537;',
-    '  vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;',
-    '  return clamp(OUT * (a / b), 0.0, 1.0);',
-    '}',
-    'vec3 lin2srgb(vec3 c){',
-    '  c = max(c, vec3(0.0));',
-    '  return mix(1.055 * pow(c, vec3(0.4166667)) - 0.055, c * 12.92, step(c, vec3(0.0031308)));',
-    '}',
+    'uniform sampler2D tBloom; uniform float strength; varying vec2 vUv;',
     'void main(){',
-    '  vec3 base = texture2D(tScene, vUv).rgb;',
-    '  vec3 bloom = texture2D(tBloom, vUv).rgb;',
-    '  gl_FragColor = vec4(lin2srgb(base + bloom * strength), 1.0);',
+    '  gl_FragColor = vec4(texture2D(tBloom, vUv).rgb * strength, 1.0);',
     '}'
   ].join('\n');
 
@@ -8236,7 +8224,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   function makeTargets(w, h) {
     var bw = Math.max(2, Math.floor(w / DOWN)), bh = Math.max(2, Math.floor(h / DOWN));
     if (rtScene) { rtScene.dispose(); rtBright.dispose(); rtBlur.dispose(); }
-    rtScene = new RenderTarget(w, h);
+    rtScene = new RenderTarget(Math.max(2, Math.floor(w / DOWN)), Math.max(2, Math.floor(h / DOWN)));
     if (rtScene.texture) { rtScene.texture.colorSpace = 'srgb'; rtScene.texture.minFilter = 1006; rtScene.texture.magFilter = 1006; }
     rtBright = new RenderTarget(bw, bh);
     rtBlur = new RenderTarget(bw, bh);
@@ -8255,8 +8243,9 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
       vertexShader: VERT, fragmentShader: BRIGHT, depthTest: false, depthWrite: false });
     mBlur = new ShaderMaterial({ uniforms: { tDiffuse: { value: null }, dir: { value: { x: 0, y: 0 } }, threshold: { value: 0 } },
       vertexShader: VERT, fragmentShader: BLUR, depthTest: false, depthWrite: false });
-    mComposite = new ShaderMaterial({ uniforms: { tScene: { value: null }, tBloom: { value: null }, strength: { value: STRENGTH }, exposure: { value: 0.85 } },
-      vertexShader: VERT, fragmentShader: COMPOSITE, depthTest: false, depthWrite: false });
+    mComposite = new ShaderMaterial({ uniforms: { tBloom: { value: null }, strength: { value: STRENGTH } },
+      vertexShader: VERT, fragmentShader: COMPOSITE, depthTest: false, depthWrite: false,
+      transparent: true, blending: 2 });      /* additive: bloom adds light, base untouched */
 
     quad = new MeshC(geo, mBright);
     quad.frustumCulled = false;
@@ -8301,21 +8290,29 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     origRender = renderer.render.bind(renderer);
     renderer.render = function (scene, camera) {
       if (!S.bloom) return origRender(scene, camera);   /* Low, or bloom off: no extra work at all */
-      renderer.setRenderTarget(rtScene);
-      origRender(scene, camera);
-      renderer.setRenderTarget(null);
+
+      origRender(scene, camera);                        /* the visible frame, unchanged */
+
       try {
+        renderer.setRenderTarget(rtScene);              /* small copy for the bright pass */
+        origRender(scene, camera);
+        renderer.setRenderTarget(null);
+
         mBlur.uniforms.tDiffuse.value = rtScene.texture;
         mBlur.uniforms.threshold.value = THRESHOLD;
         mBlur.uniforms.dir.value = { x: 1 / rtBright.width, y: 0 };
         drawPass(mBlur, rtBright);
+
         mBlur.uniforms.tDiffuse.value = rtBright.texture;
         mBlur.uniforms.threshold.value = 0.0;
         mBlur.uniforms.dir.value = { x: 0, y: 1 / rtBright.height };
         drawPass(mBlur, rtBlur);
+
         mComposite.uniforms.tBloom.value = rtBlur.texture;
-        mComposite.uniforms.tScene.value = rtScene.texture;
-        drawPass(mComposite, null);
+        mComposite.uniforms.strength.value = STRENGTH;
+        renderer.autoClear = false;                     /* keep the frame we just drew */
+        drawPass(mComposite, null);                     /* additive on top of it */
+        renderer.autoClear = true;
         S.passes++;
       } catch (e) { S.error = String(e && e.message || e); }
     };
