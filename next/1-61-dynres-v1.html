@@ -8843,7 +8843,7 @@ setInterval(apply,1000)})();
     renderer = (g && g.renderer) || null;
     if (!renderer) return false;
     readCeiling();
-    scale = Math.min(1, ceiling);     /* sane start: 1x, never above the ceiling */
+    scale = ceiling;                  /* start sharp: the ceiling is what he had before, step down only if it struggles */
     S.scale = scale;
     S.state = 'running';
     apply();
