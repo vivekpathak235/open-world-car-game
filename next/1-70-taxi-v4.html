@@ -6516,6 +6516,27 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     } catch (e) { CH.error = 'anim-throw'; }
   }
 
+  function addContactShadow (root, inst) {
+    try {
+      var Cyl = (typeof cg === 'function') ? cg : null;
+      var Std = (typeof TA === 'function') ? TA : null;
+      var Mesh = (typeof OA === 'function') ? OA : null;
+      if (!Cyl || !Std || !Mesh) return;
+      var mat = new Std({ color: 0x0a0d10, roughness: 1, metalness: 0 });
+      mat.transparent = true;
+      mat.opacity = 0.28;
+      mat.name = 'mkchar-shadow';
+      var disc = new Mesh(new Cyl(0.42, 0.42, 0.014, 16), mat);
+      disc.name = 'mk-char-shadow';
+      disc.position.y = 0.015;
+      disc.castShadow = false;
+      disc.receiveShadow = false;
+      disc.renderOrder = 1;
+      root.add(disc);
+      return disc;
+    } catch (e) { return null; }
+  }
+
   function cloneTemplate () {
     try { if (typeof iY === 'function') return iY(template); } catch (e) {}
     return template.clone(true);
@@ -6537,6 +6558,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
         o.frustumCulled = false;
       }
     });
+    if (!ch.disc) ch.disc = addContactShadow(ch.root, inst);
     ch.attached = true;
     if (!ch.root.parent && scene) scene.add(ch.root);
   }
