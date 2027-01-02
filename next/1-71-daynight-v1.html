@@ -7774,6 +7774,11 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
           var m = ms[i];
           if (!m || m.__mkNight) continue;
           if (m.type !== 'MeshLambertMaterial') continue;
+          var ck = '';
+          try { ck = m.customProgramCacheKey ? String(m.customProgramCacheKey()) : ''; } catch (e) { ck = ''; }
+          /* only the two city building materials. Patching every lambert
+           * material stopped the city chunks from building. */
+          if (ck.indexOf('atlas-v1') < 0 && ck.indexOf('vUp') < 0) continue;
           wrap(m);
         }
       });
