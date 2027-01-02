@@ -6517,10 +6517,10 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   }
 
   var PALETTES = [
-    { skin: 0xc98d63, hair: 0x241a12, shirt: 0x2f5d8a, trousers: 0x24262c, shoes: 0x14161a },
-    { skin: 0x8d5524, hair: 0x0f0d0c, shirt: 0x7a3b2e, trousers: 0x3a3f4a, shoes: 0x1a1a1c },
-    { skin: 0xe0ac69, hair: 0x3b2a1a, shirt: 0x2f6f4f, trousers: 0x2b2b33, shoes: 0x101012 },
-    { skin: 0xf1c27d, hair: 0x6b4a2f, shirt: 0xb04a3a, trousers: 0x1f2733, shoes: 0x15161a }
+    { skin: 0xa9714a, hair: 0x1d1510, shirt: 0x2f5d8a, trousers: 0x24262c, shoes: 0x14161a },
+    { skin: 0x7a4a2a, hair: 0x0d0b0a, shirt: 0x7a3b2e, trousers: 0x3a3f4a, shoes: 0x1a1a1c },
+    { skin: 0xc08a55, hair: 0x2f2116, shirt: 0x2f6f4f, trousers: 0x2b2b33, shoes: 0x101012 },
+    { skin: 0xd2a173, hair: 0x4a3320, shirt: 0xb04a3a, trousers: 0x1f2733, shoes: 0x15161a }
   ];
 
   /* the asset is one untextured mesh, so colour it by body region:
@@ -6540,16 +6540,15 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
       var C = { skin: hex3(pal.skin), hair: hex3(pal.hair), shirt: hex3(pal.shirt), trousers: hex3(pal.trousers), shoes: hex3(pal.shoes) };
       var arr = new Float32Array(pa.count * 3);
       for (var i = 0; i < pa.count; i++) {
-        var x = pa.getX(i), y = pa.getY(i);
+        var x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i);
         var f = (y - bb.min.y) / h;
-        var dx = Math.abs(x - cx) / halfW;
+        var dz = Math.abs(z - ((bb.max.z + bb.min.z) / 2)) / ((bb.max.z - bb.min.z) / 2 || 1);
         var c;
-        if (f < 0.055) c = C.shoes;
-        else if (f < 0.455) c = C.trousers;
-        else if (f < 0.795) c = (dx > 0.70 && f < 0.60) ? C.skin : C.shirt;
-        else if (f < 0.865) c = C.skin;
-        else if (f < 0.935) c = C.skin;
-        else c = C.hair;
+        if (f < 0.05) c = C.shoes;                                  /* shoes      */
+        else if (f < 0.46) c = C.trousers;                          /* legs       */
+        else if (f < 0.80) c = (dz > 0.80 && f > 0.62) ? C.skin : C.shirt;  /* hands vs shirt */
+        else if (f < 0.955) c = C.skin;                             /* head + neck */
+        else c = C.hair;                                            /* hair        */
         arr[i * 3] = c[0]; arr[i * 3 + 1] = c[1]; arr[i * 3 + 2] = c[2];
       }
       var Attr = pa.constructor;
