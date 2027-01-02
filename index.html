@@ -7567,18 +7567,22 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
         } catch (e) { D.error = String((e && e.message) || e); }
       }
     } catch (e) { D.error = String((e && e.message) || e); }
-    if (!roadMats.length) {
-      try {
-        g.scene.traverse(function (o) {
-          if (!o.isMesh || !/road-surface/i.test(o.name || '')) return;
-          var ms = Array.isArray(o.material) ? o.material : [o.material];
-          for (var i = 0; i < ms.length; i++) if (ms[i] && ms[i].color && roadMats.indexOf(ms[i]) < 0) roadMats.push(ms[i]);
-        });
-      } catch (e) {}
-    }
     if (sun) sunBase = sun.intensity;
     if (hemi) hemiBase = hemi.intensity;
     return !!(sun && sky);
+  }
+
+  /* the city streams in after this module starts, so the road meshes are
+   * usually not in the scene at init: collect them lazily until they appear */
+  function collectRoads (g) {
+    if (!g || !g.scene || roadMats.length) return;
+    try {
+      g.scene.traverse(function (o) {
+        if (!o.isMesh || !/road-surface/i.test(o.name || '')) return;
+        var ms = Array.isArray(o.material) ? o.material : [o.material];
+        for (var i = 0; i < ms.length; i++) if (ms[i] && ms[i].color && roadMats.indexOf(ms[i]) < 0) roadMats.push(ms[i]);
+      });
+    } catch (e) {}
   }
 
   function lerp (a, b, k) { return a + (b - a) * k; }
@@ -7631,6 +7635,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     try { if (window.__mkNightPatch) window.__mkNightPatch(game, 1 - day, dir); } catch (e) {}
     /* road markings are the first thing to disappear at dusk: lift the road
      * material only, never the buildings (measured on the live page) */
+    collectRoads(game);
     if (roadMats.length) {
       var rk = 1 + 1.0 * (1 - day);
       for (var ri = 0; ri < roadMats.length; ri++) {
