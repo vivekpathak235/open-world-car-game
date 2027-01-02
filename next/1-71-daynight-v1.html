@@ -7638,6 +7638,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
       if (r && !r.__mkDayNight) {
         var orig = r.render.bind(r);
         r.render = function (sc, cam) {
+          try { window.__mkCam = cam; } catch (e) {}
           try {
             var st = game.scene;
             if (st && st.environmentIntensity != null) st.environmentIntensity = lerp(envBase * 0.10, envBase, curDay);
@@ -7888,7 +7889,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   window.__mkWindows = function (g, night) {
     uni.uNight.value = Math.max(0, Math.min(1.2, night));
     if (!g || !g.scene) return;
-    var cam = g.camera;
+    var cam = g.camera || window.__mkCam || null;
     if (!cam) g.scene.traverse(function (o) { if (!cam && o.isCamera) cam = o; });
     if (!cam) return;
     var now = performance.now();
