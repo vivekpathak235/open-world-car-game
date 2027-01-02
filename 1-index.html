@@ -8156,7 +8156,13 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   .has-minimap #touch .reset{left:132px;top:52px}
 }
 </style>
-  </head>
+  <link rel="manifest" href="/open-world-car-game/manifest.webmanifest">
+<meta name="theme-color" content="#0b1a1e">
+<link rel="apple-touch-icon" href="/open-world-car-game/icons/mk-180.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+</head>
   <body>
     <div id="app"></div>
     <div id="loading">Loading Mountain King&hellip;</div>
@@ -8608,41 +8614,36 @@ setInterval(apply,1000)})();
 
 </script>
 <script>
-/* Mountain King - automatic fullscreen on Android (auto-fullscreen-v1)
+/* Mountain King - fullscreen on Android (auto-fullscreen-v2)
  *
- * Chrome will not grant fullscreen without a user gesture, so this requests it
- * on the first tap anywhere in the page - in practice the menu tap that starts
- * the game - which the player cannot tell apart from "it just went fullscreen".
+ * Chrome checks user activation at the instant requestFullscreen is called and
+ * drops the request if anything runs first. So the first statement of the
+ * gesture handler is the bare call on documentElement: no options object (an
+ * invalid enum there throws before the request is made), no await, no promise
+ * chain, no timer. The promise is only handled after the call has been made.
  *
- * Once fullscreen is granted the screen orientation is locked to landscape:
- * the HUD is four corner clusters (minimap top-left, dial, steering pad,
- * gas/brake column) and the chase camera is 62 degrees wide, so a wide view is
- * what the layout and the driving both want. In portrait the dial has to be
- * shrunk to 62% and moved to the top just to stay clear of the pads, which is
- * a compromise, not the design.
+ * It is silent by design: no hint, no prompt, no on-screen text. The home-screen
+ * install route (manifest + sw) is what opens the game with no address bar at
+ * all, and that is offered by Chrome's own menu, not by the game.
  *
- * Refusal is handled: nothing here blocks the game. If the browser says no the
- * game plays exactly as before, the request is retried on the next gesture up
- * to a small cap, and the counter resets after a success so that leaving
- * fullscreen and tapping again puts the player back in it.
- *
- * Desktop is left alone: only touch devices auto-enter, so a desktop player
- * does not get their browser hijacked. ?fullscreen=on / off forces either way
- * for testing.
+ * Desktop is left alone. ?fullscreen=on / off forces either way for testing,
+ * ?fsdebug=1 shows the live state so a phone can screenshot the reason.
  */
 (function mkAutoFullscreen () {
   'use strict';
 
   var S = window.__fullscreen = {
-    state: 'idle',        /* idle | requesting | fullscreen | refused | exited */
+    state: 'idle',        /* idle | requesting | fullscreen | refused | gave_up | exited | off */
     attempts: 0,
     entries: 0,
     orientation: null,
     lastError: null,
-    enabled: null
+    lastMessage: '',
+    enabled: null,
   };
 
   var MAX_TRIES = 4;
+  var lastAt = 0;
 
   function forced () {
     try {
@@ -8664,20 +8665,8 @@ setInterval(apply,1000)})();
   S.enabled = (f === null) ? touchDevice() : f;
   if (!S.enabled) { S.state = 'off'; return; }
 
-  function el () { return document.documentElement; }
   function current () {
     return document.fullscreenElement || document.webkitFullscreenElement || null;
-  }
-
-  function request () {
-    var e = el();
-    var fn = e.requestFullscreen || e.webkitRequestFullscreen || e.msRequestFullscreen;
-    if (!fn) { S.lastError = 'unsupported'; return null; }
-    try {
-      return fn.call(e, { navigationUI: 'hide' });
-    } catch (err) {
-      try { return fn.call(e); } catch (err2) { S.lastError = String(err2 && err2.name || err2); return null; }
-    }
   }
 
   function lockLandscape () {
@@ -8692,52 +8681,47 @@ setInterval(apply,1000)})();
     } catch (err) { S.orientation = 'error:' + (err && err.name || ''); }
   }
 
-  function enter (why) {
+  function fail (err) {
+    S.lastError = (err && err.name) || 'refused';
+    S.lastMessage = (err && err.message) || '';
+    S.state = S.attempts >= MAX_TRIES ? 'gave_up' : 'refused';
+  }
+
+  function gesture () {
+    var now = Date.now();
+    if (now - lastAt < 400) return;          /* one attempt per tap */
     if (current()) return;
+    if (S.state === 'gave_up') return;
     if (S.attempts >= MAX_TRIES) { S.state = 'gave_up'; return; }
+
+    lastAt = now;
     S.attempts++;
     S.state = 'requesting';
-    var p = request();
-    if (!p || typeof p.then !== 'function') {
-      /* either the API is missing, or it threw synchronously (headless,
-         embedded webview, or a gesture the browser refused) */
-      if (!S.lastError) S.lastError = 'no-api';
-      S.state = S.attempts >= MAX_TRIES ? 'gave_up' : 'refused';
+
+    var e = document.documentElement;
+    var fn = e.requestFullscreen || e.webkitRequestFullscreen || e.msRequestFullscreen;
+    if (!fn) {
+      S.lastError = 'unsupported';
+      S.state = 'gave_up';
       return;
     }
+
+    var p;
+    try {
+      p = fn.call(e);                        /* synchronous, still inside the gesture */
+    } catch (err) { fail(err); return; }
+
+    if (!p || typeof p.then !== 'function') { S.state = 'pending'; return; }
     p.then(function () {
       S.state = 'fullscreen';
       S.entries++;
-      S.attempts = 0;          /* a success re-arms the retries */
+      S.attempts = 0;
       lockLandscape();
-    }).catch(function (err) {
-      S.lastError = (err && err.name) || 'refused';
-      S.lastMessage = (err && err.message) || '';
-      /* some Chrome builds reject the options form; try the bare call once */
-      if (err && (err.name === 'TypeError' || err.name === 'NotSupportedError') && !S.retriedPlain) {
-        S.retriedPlain = true;
-        var e2 = el();
-        var fn2 = e2.requestFullscreen || e2.webkitRequestFullscreen;
-        if (fn2) {
-          try {
-            var p2 = fn2.call(e2);
-            if (p2 && p2.then) p2.catch(function (e3) { S.lastError = (e3 && e3.name) || 'refused'; S.lastMessage = (e3 && e3.message) || ''; });
-            return;
-          } catch (e4) { S.lastError = String(e4 && e4.name || e4); }
-        }
-      }
-      S.state = S.attempts >= MAX_TRIES ? 'gave_up' : 'refused';
-    });
+    }).catch(fail);
   }
 
-  function onGesture () {
-    if (current()) return;
-    if (S.state === 'gave_up') return;
-    enter('gesture');
-  }
-
-  ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown'].forEach(function (t) {
-    window.addEventListener(t, onGesture, { capture: true, passive: true });
+  ['pointerdown', 'touchend', 'click', 'keydown'].forEach(function (t) {
+    window.addEventListener(t, gesture, { capture: true, passive: true });
   });
 
   ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (t) {
@@ -8753,7 +8737,6 @@ setInterval(apply,1000)})();
     });
   });
 
-  /* ?fsdebug=1 shows the live state so a phone can screenshot the reason */
   try {
     if (new URLSearchParams(location.search).get('fsdebug') === '1') {
       var d = document.createElement('div');
@@ -8765,16 +8748,35 @@ setInterval(apply,1000)})();
         var on = !!(document.fullscreenElement || document.webkitFullscreenElement);
         d.textContent = 'fs=' + (on ? 'ON' : 'off') + ' state=' + S.state + ' tries=' + S.attempts +
           ' entries=' + S.entries + '\nlast=' + (S.lastError || '-') + ' ' + (S.lastMessage || '') +
-          '\norient=' + (S.orientation || '-') + ' touch=' + (S.enabled ? 'y' : 'n');
+          '\norient=' + (S.orientation || '-') + ' touch=' + (S.enabled ? 'y' : 'n') +
+          '\nstandalone=' + ((window.matchMedia && matchMedia('(display-mode: standalone)').matches) ? 'y' : 'n');
       }, 500);
     }
   } catch (e) {}
 
-  /* Chrome needs the page to be scrollable-free for a clean fullscreen view */
   try {
     var st = document.createElement('style');
     st.textContent = 'html,body{overscroll-behavior:none}';
     document.head.appendChild(st);
+  } catch (e) {}
+})();
+
+</script>
+<script>
+/* Mountain King - home-screen install support (silent)
+ *
+ * A service worker with a fetch handler is what Chrome needs to treat the site
+ * as installable and build a WebAPK from the manifest; this one caches nothing
+ * and answers no requests, so the game loads exactly as it does without it.
+ * Nothing is shown to the player: no banner, no prompt, no text. Installing is
+ * Chrome's own menu item.
+ */
+(function () {
+  'use strict';
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    navigator.serviceWorker.register('sw.js')
+      .catch(function () {});
   } catch (e) {}
 })();
 
