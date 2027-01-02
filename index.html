@@ -6425,158 +6425,184 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
 })();
 
 
-/* Mountain King - reusable street character (mk-char-v1)
+/* Mountain King - reusable street character (mk-char-v2)
  *
- * One low-poly character with a simple procedural walk rig, built to be reused:
- * taxi passengers now, street pedestrians later. Everything is boxes and one
- * cylinder, so a character costs a handful of draw calls.
+ * A real rigged low-poly humanoid (Quaternius "Animated Human", CC0 / public
+ * domain, via poly.pizza) with the authored walk and idle cycles baked out to a
+ * small JSON clip table, because this game bundle ships three.js without its
+ * animation classes. Skinning comes from the bundle's own loader; the clip
+ * sampler here is about forty lines.
  *
- * Usage from inside the game bundle:
- *   var ch = window.__mkChar.spawn({ x: 10, z: 4, yaw: 0, coat: 0x2f5d8a });
- *   ch.walkTo(x, z, { speed: 1.5, onArrive: function () { ... } });
- *   ch.idle();
- *   ch.remove();
+ * Same API as v1, so callers do not change:
+ *   var ch = window.__mkChar.spawn({ x: 10, z: 4 });
+ *   ch.walkTo(x, z, { speed: 1.5, onArrive: fn });
+ *   ch.idle(); ch.face(x, z); ch.pos(); ch.remove();
  *
- * The module runs its own update loop while any character exists, so callers do
- * not have to drive it from their own tick.
+ * Assets, both served next to the game:
+ *   1-char.glb      model + skin (animations stripped; the loader has no
+ *                   AnimationClip class in this build)
+ *   char-anim.json  Walk (1.0 s, 20 fps) and Idle (2.0 s, 10 fps) tracks
+ *
+ * Licence: model CC0 (public domain) by Quaternius, poly.pizza/m/c3Ibh9I3udk.
  */
 (function mkChar () {
   'use strict';
 
   var CH = window.__mkChar = {
-    version: 'mk-char-v1', list: [], spawn: spawn, update: update, stats: { alive: 0, spawns: 0 }
+    version: 'mk-char-v2', list: [], spawn: spawn, update: update,
+    stats: { alive: 0, spawns: 0 }, ready: false, loading: false, error: null,
+    modelHeight: null, scale: 1
   };
 
   var scene = null, timer = 0, lastT = 0;
+  var template = null, clips = null, pending = [];
 
-  /* three's classes come from the bundle scope (minified names) with a runtime
-   * fallback derived from live objects, so a rebuild with new names still works */
-  function resolve () {
-    var out = {};
-    try { if (typeof tA === 'function') out.Box = tA; } catch (e) {}
-    try { if (typeof cg === 'function') out.Cyl = cg; } catch (e) {}
-    try { if (typeof TA === 'function') out.Std = TA; } catch (e) {}
-    try { if (typeof OA === 'function') out.Mesh = OA; } catch (e) {}
-    try { if (typeof Og === 'function') out.Group = Og; } catch (e) {}
-    try { if (typeof mA === 'function') out.Color = mA; } catch (e) {}
-    var g = window.__game;
-    if (g && g.scene) {
-      var probe = null;
-      g.scene.traverse(function (o) { if (!probe && o.isMesh && o.material && o.material.isMeshStandardMaterial) probe = o; });
-      if (probe) {
-        if (!out.Mesh) out.Mesh = probe.constructor;
-        if (!out.Std) out.Std = probe.material.constructor;
-        if (!out.Color && probe.material.color) out.Color = probe.material.color.constructor;
+  function baseUrl () {
+    try { return document.baseURI.replace(/[^/]*$/, ''); } catch (e) { return ''; }
+  }
+
+  function groupCtor () {
+    try { if (typeof Og === 'function') return Og; } catch (e) {}
+    return null;
+  }
+
+  function measure (root) {
+    var mnx = 1e9, mny = 1e9, mnz = 1e9, mxx = -1e9, mxy = -1e9, mxz = -1e9;
+    root.updateMatrixWorld(true);
+    root.traverse(function (o) {
+      if (!o.geometry) return;
+      o.geometry.computeBoundingBox();
+      var bb = o.geometry.boundingBox;
+      if (!bb) return;
+      var e = o.matrixWorld.elements;
+      var cs = [[bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.min.y, bb.min.z], [bb.min.x, bb.max.y, bb.min.z], [bb.min.x, bb.min.y, bb.max.z],
+                [bb.max.x, bb.max.y, bb.min.z], [bb.max.x, bb.min.y, bb.max.z], [bb.min.x, bb.max.y, bb.max.z], [bb.max.x, bb.max.y, bb.max.z]];
+      for (var i = 0; i < 8; i++) {
+        var c = cs[i];
+        var x = e[0] * c[0] + e[4] * c[1] + e[8] * c[2] + e[12];
+        var y = e[1] * c[0] + e[5] * c[1] + e[9] * c[2] + e[13];
+        var z = e[2] * c[0] + e[6] * c[1] + e[10] * c[2] + e[14];
+        if (x < mnx) mnx = x; if (y < mny) mny = y; if (z < mnz) mnz = z;
+        if (x > mxx) mxx = x; if (y > mxy) mxy = y; if (z > mxz) mxz = z;
       }
-      if (!out.Group) out.Group = g.scene.constructor;
+    });
+    return { min: { x: mnx, y: mny, z: mnz }, max: { x: mxx, y: mxy, z: mxz } };
+  }
+
+  function load () {
+    if (template || CH.loading) return;
+    CH.loading = true;
+    var Loader = null;
+    try { if (typeof DY === 'function') Loader = DY; } catch (e) {}
+    if (!Loader) { CH.error = 'no-loader'; CH.loading = false; return; }
+    try {
+      var loader = new Loader();
+      loader.load(baseUrl() + '1-char.glb', function (gltf) {
+        template = gltf.scene || gltf.scenes[0];
+        var bb = measure(template);
+        var h = bb.max.y - bb.min.y;
+        CH.modelHeight = Math.round(h * 100) / 100;
+        CH.scale = h > 0.1 ? 1.78 / h : 1;
+        CH.ready = true;
+        CH.error = null;
+        for (var i = 0; i < pending.length; i++) attach(pending[i]);
+        pending.length = 0;
+      }, undefined, function (e) { CH.error = 'load:' + ((e && e.message) || e); });
+    } catch (e) { CH.error = 'load-throw:' + ((e && e.message) || e); CH.loading = false; return; }
+
+    try {
+      fetch(baseUrl() + 'char-anim.json').then(function (r) { return r.json(); })
+        .then(function (j) { clips = j; }).catch(function (e) { CH.error = 'anim:' + ((e && e.message) || e); });
+    } catch (e) { CH.error = 'anim-throw'; }
+  }
+
+  function addContactShadow (root, inst) {
+    try {
+      var Cyl = (typeof cg === 'function') ? cg : null;
+      var Std = (typeof TA === 'function') ? TA : null;
+      var Mesh = (typeof OA === 'function') ? OA : null;
+      if (!Cyl || !Std || !Mesh) return;
+      var mat = new Std({ color: 0x0a0d10, roughness: 1, metalness: 0 });
+      mat.transparent = true;
+      mat.opacity = 0.28;
+      mat.name = 'mkchar-shadow';
+      var disc = new Mesh(new Cyl(0.42, 0.42, 0.014, 16), mat);
+      disc.name = 'mk-char-shadow';
+      disc.position.y = 0.015;
+      disc.castShadow = false;
+      disc.receiveShadow = false;
+      disc.renderOrder = 1;
+      root.add(disc);
+      return disc;
+    } catch (e) { return null; }
+  }
+
+  function cloneTemplate () {
+    try { if (typeof iY === 'function') return iY(template); } catch (e) {}
+    return template.clone(true);
+  }
+
+  function attach (ch) {
+    if (ch.attached || !template) return;
+    var G = groupCtor();
+    var inst = cloneTemplate();
+    inst.scale.setScalar(CH.scale);
+    ch.root.add(inst);
+    ch.inst = inst;
+    ch.bones = {};
+    inst.traverse(function (o) {
+      if (o.isBone) ch.bones[o.name] = o;
+      if (o.isMesh || o.isSkinnedMesh) {
+        o.castShadow = true;
+        o.receiveShadow = false;
+        o.frustumCulled = false;
+      }
+    });
+    if (!ch.disc) ch.disc = addContactShadow(ch.root, inst);
+    ch.attached = true;
+    if (!ch.root.parent && scene) scene.add(ch.root);
+  }
+
+  /* ---------------------------------------------------------- clip sampler */
+  function sampleClip (clip, t, ch) {
+    if (!clip || !ch.bones) return;
+    var n = clip.tracks[0] && clip.tracks[0].v ? clip.tracks[0].v.length : 0;
+    if (!n) return;
+    var frames = n;
+    var f = Math.floor((t % clip.dur) * clip.fps) % frames;
+    if (f < 0) f += frames;
+    for (var i = 0; i < clip.tracks.length; i++) {
+      var tr = clip.tracks[i];
+      var bone = ch.bones[tr.n];
+      if (!bone) continue;
+      var v = tr.v[f];
+      if (!v) continue;
+      if (tr.p === 'rotation' && bone.quaternion) {
+        bone.quaternion.set(v[0], v[1], v[2], v[3]);
+      } else if (tr.p === 'translation' && bone.position) {
+        bone.position.set(v[0], v[1], v[2]);
+      }
     }
-    return out;
   }
 
-  function material (T, color, rough, metal) {
-    var m = new T.Std({ color: color, roughness: rough == null ? 0.85 : rough, metalness: metal || 0 });
-    m.name = 'mkchar';
-    return m;
-  }
-
-  function box (T, w, h, d, mat) {
-    var m = new T.Mesh(new T.Box(w, h, d), mat);
-    m.castShadow = false;
-    m.receiveShadow = false;
-    return m;
-  }
-
-  function build (T, opts) {
-    var coat = opts.coat == null ? 0x2f5d8a : opts.coat;
-    var trouser = opts.trouser == null ? 0x22262e : opts.trouser;
-    var skin = opts.skin == null ? 0xc98d63 : opts.skin;
-    var hair = opts.hair == null ? 0x1b1a19 : opts.hair;
-
-    var root = new T.Group();
-    root.name = 'mk-char';
-
-    var mCoat = material(T, coat, 0.9);
-    var mTrouser = material(T, trouser, 0.95);
-    var mSkin = material(T, skin, 0.7);
-    var mHair = material(T, hair, 0.95);
-    var mShoe = material(T, 0x14161a, 0.9);
-
-    var hips = new T.Group();
-    hips.position.y = 0.92;
-    root.add(hips);
-
-    var pelvis = box(T, 0.34, 0.18, 0.22, mTrouser);
-    pelvis.position.y = 0.02;
-    hips.add(pelvis);
-
-    var torso = new T.Group();
-    torso.position.y = 0.11;
-    hips.add(torso);
-    var chest = box(T, 0.40, 0.56, 0.24, mCoat);
-    chest.position.y = 0.28;
-    torso.add(chest);
-    var shoulders = box(T, 0.46, 0.12, 0.24, mCoat);
-    shoulders.position.y = 0.52;
-    torso.add(shoulders);
-
-    var neck = box(T, 0.12, 0.08, 0.12, mSkin);
-    neck.position.y = 0.60;
-    torso.add(neck);
-    var head = box(T, 0.21, 0.24, 0.21, mSkin);
-    head.position.y = 0.76;
-    torso.add(head);
-    var cap = box(T, 0.225, 0.09, 0.225, mHair);
-    cap.position.y = 0.89;
-    torso.add(cap);
-
-    function limb (w, h, d, mat, px, py, pz) {
-      var pivot = new T.Group();
-      pivot.position.set(px, py, pz);
-      var m = box(T, w, h, d, mat);
-      m.position.y = -h / 2;
-      pivot.add(m);
-      return pivot;
-    }
-
-    var armL = limb(0.11, 0.58, 0.13, mCoat, -0.255, 0.50, 0);
-    var armR = limb(0.11, 0.58, 0.13, mCoat, 0.255, 0.50, 0);
-    torso.add(armL); torso.add(armR);
-    var handL = box(T, 0.10, 0.10, 0.12, mSkin); handL.position.y = -0.60; armL.add(handL);
-    var handR = box(T, 0.10, 0.10, 0.12, mSkin); handR.position.y = -0.60; armR.add(handR);
-
-    var legL = limb(0.15, 0.86, 0.17, mTrouser, -0.105, -0.02, 0);
-    var legR = limb(0.15, 0.86, 0.17, mTrouser, 0.105, -0.02, 0);
-    hips.add(legL); hips.add(legR);
-    var footL = box(T, 0.16, 0.09, 0.26, mShoe); footL.position.set(0, -0.88, 0.05); legL.add(footL);
-    var footR = box(T, 0.16, 0.09, 0.26, mShoe); footR.position.set(0, -0.88, 0.05); legR.add(footR);
-
-    /* cheap contact shadow so the feet do not float */
-    var disc = new T.Mesh(new T.Cyl(0.42, 0.42, 0.012, 14), material(T, 0x0a0d10, 1, 0));
-    disc.material.transparent = true;
-    disc.material.opacity = 0.26;
-    disc.position.y = 0.015;
-    disc.castShadow = false;
-    root.add(disc);
-
-    return { root: root, hips: hips, torso: torso, head: head, armL: armL, armR: armR, legL: legL, legR: legR };
-  }
-
+  /* --------------------------------------------------------------- public */
   function spawn (opts) {
     opts = opts || {};
     var g = window.__game;
     if (!g || !g.scene) return null;
     scene = g.scene;
-    var T = resolve();
-    if (!T.Box || !T.Std || !T.Mesh || !T.Group) return null;
-    var rig = build(T, opts);
-    rig.root.position.set(opts.x || 0, opts.y || 0, opts.z || 0);
-    rig.root.rotation.y = opts.yaw || 0;
-    scene.add(rig.root);
+    var G = groupCtor();
+    if (!G) return null;
+    var root = new G();
+    root.name = 'mk-char';
+    root.position.set(opts.x || 0, opts.y || 0, opts.z || 0);
+    root.rotation.y = opts.yaw || 0;
+    scene.add(root);
 
     var ch = {
-      rig: rig, root: rig.root,
-      mode: 'idle', t: Math.random() * 6.28, speed: 1.4,
-      target: null, onArrive: null, phase: 0, removeAt: 0,
+      root: root, inst: null, bones: null, attached: false,
+      mode: 'idle', t: Math.random() * 1.6, walkT: Math.random(), speed: 1.4,
+      target: null, onArrive: null, yawOffset: 0,
       walkTo: function (x, z, o) {
         o = o || {};
         this.target = { x: x, z: z };
@@ -6601,12 +6627,16 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
         if (this.root.parent) this.root.parent.remove(this.root);
         var i = CH.list.indexOf(this);
         if (i >= 0) CH.list.splice(i, 1);
+        var j = pending.indexOf(this);
+        if (j >= 0) pending.splice(j, 1);
         CH.stats.alive = CH.list.length;
       }
     };
     CH.list.push(ch);
     CH.stats.alive = CH.list.length;
     CH.stats.spawns++;
+    if (template) attach(ch); else pending.push(ch);
+    load();
     start();
     return ch;
   }
@@ -6625,10 +6655,10 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     var now = performance.now();
     var dt = Math.min(0.05, (now - lastT) / 1000);
     lastT = now;
+    var walk = clips && clips.Walk, idle = clips && clips.Idle;
     for (var i = CH.list.length - 1; i >= 0; i--) {
       var ch = CH.list[i];
       if (!ch || ch.dead) continue;
-      var r = ch.rig;
       if (ch.mode === 'walk' && ch.target) {
         var dx = ch.target.x - ch.root.position.x;
         var dz = ch.target.z - ch.root.position.z;
@@ -6649,26 +6679,12 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
           var diff = ((want - cur + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
           ch.root.rotation.y = cur + diff * Math.min(1, dt * 9);
         }
-        ch.phase += dt * ch.speed * 4.6;
-        var s = Math.sin(ch.phase);
-        r.legL.rotation.x = s * 0.62;
-        r.legR.rotation.x = -s * 0.62;
-        r.armL.rotation.x = -s * 0.52;
-        r.armR.rotation.x = s * 0.52;
-        r.hips.position.y = 0.92 + Math.abs(Math.cos(ch.phase)) * 0.035;
-        r.torso.rotation.x = 0.05;
-        r.torso.rotation.y = s * 0.06;
+        /* one walk cycle covers about 1.45 m */
+        ch.walkT += (ch.speed * dt) / 1.45;
+        if (walk) sampleClip(walk, ch.walkT, ch);
       } else {
-        /* idle: settle the limbs, small breathing bob */
         ch.t += dt;
-        var k = Math.min(1, dt * 6);
-        r.legL.rotation.x += (0 - r.legL.rotation.x) * k;
-        r.legR.rotation.x += (0 - r.legR.rotation.x) * k;
-        r.armL.rotation.x += (0 - r.armL.rotation.x) * k;
-        r.armR.rotation.x += (0 - r.armR.rotation.x) * k;
-        r.hips.position.y = 0.92 + Math.sin(ch.t * 1.6) * 0.008;
-        r.torso.rotation.x = 0.02;
-        r.torso.rotation.y = Math.sin(ch.t * 0.7) * 0.04;
+        if (idle) sampleClip(idle, ch.t, ch);
       }
     }
     stopIfIdle();
@@ -6677,6 +6693,9 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   window.__mkCharClear = function () {
     while (CH.list.length) CH.list[0].remove();
   };
+  window.__mkCharReload = function () { template = null; CH.ready = false; CH.loading = false; load(); };
+
+  load();
 })();
 
 /* Mountain King - Taxi Mode v3 (taxi-loop-v3)
@@ -6874,7 +6893,9 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   }
 
   function fmtDist (d) {
-    return d > 950 ? (d / 1000).toFixed(1) + ' km' : Math.round(d / 10) * 10 + ' m';
+    if (d > 950) return (d / 1000).toFixed(1) + ' km';
+    if (d < 20) return Math.max(1, Math.round(d)) + ' m';
+    return Math.round(d / 10) * 10 + ' m';
   }
 
   /* ------------------------------------------------------------- request */
