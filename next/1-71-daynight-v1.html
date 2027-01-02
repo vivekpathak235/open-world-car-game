@@ -7787,30 +7787,32 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     if (mat) return mat;
     var sky = null;
     g.scene.traverse(function (o) { if (!sky && o.isSky) sky = o; });
-    var Ctor = sky && sky.material ? sky.material.constructor : null;
-    if (!Ctor) return null;
-    mat = new Ctor({
-      uniforms: uni,
-      transparent: true,
-      depthWrite: false,
-      blending: 2,
-      vertexShader: [
+    if (!sky || !sky.material || !sky.material.clone) return null;
+    /* the sky material's own class ignores constructor arguments, so clone it
+     * and swap the shaders out instead of constructing one */
+    mat = sky.material.clone();
+    mat.uniforms = uni;
+    mat.transparent = true;
+    mat.depthWrite = false;
+    mat.blending = 2;
+    mat.side = 0;
+    mat.vertexShader = [
         'attribute vec3 color;',
         'varying vec3 vC;',
         'void main(){',
         '  vC = color;',
         '  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);',
         '}'
-      ].join('\n'),
-      fragmentShader: [
+      ].join('\n');
+    mat.fragmentShader = [
         'uniform float uNight;',
         'varying vec3 vC;',
         'void main(){',
         '  gl_FragColor = vec4(vC * uNight, 1.0);',
         '}'
-      ].join('\n')
-    });
-    return mat;
+      ].join('\n');
+    mat.needsUpdate = true;
+        return mat;
   }
 
   function build (g, cam) {
