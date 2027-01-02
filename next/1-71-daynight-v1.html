@@ -7536,7 +7536,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   var t = startHour / 24;
 
   var game = null, sky = null, sun = null, hemi = null, fog = null;
-  var sunBase = 3, hemiBase = 1, last = 0;
+  var sunBase = 3, hemiBase = 1, envBase = 0.75, last = 0;
 
   function find (g) {
     if (sun && sky) return true;
@@ -7547,6 +7547,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
         if (!hemi && o.isHemisphereLight) hemi = o;
       });
       fog = g.scene.fog || null;
+      if (g.scene && g.scene.environmentIntensity != null) envBase = g.scene.environmentIntensity;
     } catch (e) { D.error = String((e && e.message) || e); }
     if (sun) sunBase = sun.intensity;
     if (hemi) hemiBase = hemi.intensity;
@@ -7592,6 +7593,13 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
       if (u.mieCoefficient) u.mieCoefficient.value = lerp(0.003, 0.004, day) + dusk * 0.004;
       if (u.mieDirectionalG) u.mieDirectionalG.value = 0.82;
     }
+    /* the scene is lit mostly by the HDRI environment, not by the sun: without
+     * dimming that too, night is a black sky over a fully lit town */
+    try {
+      if (game && game.scene && game.scene.environmentIntensity != null) {
+        game.scene.environmentIntensity = lerp(envBase * 0.10, envBase, day);
+      }
+    } catch (e) {}
     if (fog && fog.color && fog.color.setRGB) {
       var fr = lerp(0.05, 0.81, day), fg = lerp(0.07, 0.88, day), fb = lerp(0.12, 0.91, day);
       if (dusk > 0.1) { fr = lerp(fr, 0.85, dusk * 0.6); fg = lerp(fg, 0.62, dusk * 0.6); fb = lerp(fb, 0.45, dusk * 0.6); }
