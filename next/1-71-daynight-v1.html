@@ -7537,6 +7537,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
 
   var game = null, sky = null, sun = null, hemi = null, fog = null;
   var sunBase = 3, hemiBase = 1, envBase = 0.75, last = 0;
+  var curDay = 1;
 
   function find (g) {
     if (sun && sky) return true;
@@ -7567,6 +7568,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     var dir = { x: Math.cos(az) * horiz, y: el, z: Math.sin(az) * horiz };
 
     var day = clamp01((el + 0.10) / 0.35);        /* 0 at night, 1 in full day */
+    curDay = day;
     var dusk = clamp01(1 - Math.abs(el) / 0.30);  /* 1 at the horizon */
 
     if (sun) {
@@ -7628,6 +7630,22 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     D.tier = tier();
     D.mode = mode;
     D.running = true;
+    /* the game rewrites scene.environmentIntensity on its own update, so a
+     * timer write loses the race: dim it right before the frame is drawn */
+    try {
+      var r = game.renderer;
+      if (r && !r.__mkDayNight) {
+        var orig = r.render.bind(r);
+        r.render = function (sc, cam) {
+          try {
+            var st = game.scene;
+            if (st && st.environmentIntensity != null) st.environmentIntensity = lerp(envBase * 0.10, envBase, curDay);
+          } catch (e) {}
+          return orig(sc, cam);
+        };
+        r.__mkDayNight = true;
+      }
+    } catch (e) {}
     clearInterval(iv);
     last = performance.now();
     setInterval(function () {
