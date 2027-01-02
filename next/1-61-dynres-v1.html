@@ -8866,12 +8866,15 @@ setInterval(apply,1000)})();
     } catch (e) { S.reason = String(e && e.name || e); }
   }
 
+  var lastCheck = 0;
+
   function feed (dt) {
     if (off || !renderer) return;
     avg = avg * (1 - ALPHA) + dt * ALPHA;
     S.avg = avg;
     frames++;
-    if (frames % 30 === 0) decide(performance.now());
+    var t = performance.now();
+    if (t - lastCheck >= 500) { lastCheck = t; decide(t); }   /* time-based, so a slow device still reacts */
   }
 
   function decide (t) {
