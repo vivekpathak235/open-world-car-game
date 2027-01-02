@@ -6556,6 +6556,22 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
         o.castShadow = true;
         o.receiveShadow = false;
         o.frustumCulled = false;
+        /* the asset ships one untextured material, so tint per character */
+        try {
+          if (o.material) {
+            var mats = Array.isArray(o.material) ? o.material : [o.material];
+            for (var mi = 0; mi < mats.length; mi++) {
+              var src = mats[mi];
+              if (!src) continue;
+              var m2 = src.clone ? src.clone() : src;
+              if (m2.color && m2.color.setHex) m2.color.setHex(ch.color || 0x8f9aa6);
+              m2.roughness = 0.85;
+              m2.metalness = 0;
+              m2.name = 'mkchar-body';
+              if (Array.isArray(o.material)) o.material[mi] = m2; else o.material = m2;
+            }
+          }
+        } catch (e) {}
       }
     });
     if (!ch.disc) ch.disc = addContactShadow(ch.root, inst);
@@ -6602,6 +6618,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     var ch = {
       root: root, inst: null, bones: null, attached: false,
       mode: 'idle', t: Math.random() * 1.6, walkT: Math.random(), speed: 1.4,
+      color: opts.color || 0x8f9aa6,
       target: null, onArrive: null, yawOffset: 0,
       walkTo: function (x, z, o) {
         o = o || {};
