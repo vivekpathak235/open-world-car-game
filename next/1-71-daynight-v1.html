@@ -7676,8 +7676,8 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     'float mkH = fract(sin(dot(mkCell, vec3(12.9898,78.233,37.719))) * 43758.5453);',
     'float mkLit = step(0.55, mkH);',
     'vec3 mkWarm = mix(vec3(1.0,0.70,0.34), vec3(1.0,0.86,0.58), fract(mkH*7.31));',
-    'mkGlow += mkWin * mkLit * mkWarm * uNight * 1.25;',
-    'diffuseColor.rgb *= mix(1.0, mix(0.28, 0.85, mkWin), uNight);'
+    'mkGlow += mkWin * mkLit * mkWarm * uNight * 1.9;',
+    'diffuseColor.rgb *= mix(1.0, mix(0.58, 0.90, mkWin), uNight);'
   ].join('\n');
 
   function wrap (mat) {
