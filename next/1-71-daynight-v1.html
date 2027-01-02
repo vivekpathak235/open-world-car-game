@@ -7708,6 +7708,15 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
         }
       } catch (e) {}
     };
+    /* three caches compiled programs by this key: without changing it the
+     * patched material silently reuses the old program and onBeforeCompile
+     * never runs again */
+    var origKey = mat.customProgramCacheKey;
+    mat.customProgramCacheKey = function () {
+      var k = '';
+      try { k = origKey ? String(origKey.call(this)) : ''; } catch (e) { k = ''; }
+      return 'mknight|' + k;
+    };
     mat.needsUpdate = true;
     mat.__mkNight = true;
     patchedMats.push(mat);
