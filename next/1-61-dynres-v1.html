@@ -8901,8 +8901,9 @@ setInterval(apply,1000)})();
     var dt = t - lastT;
     lastT = t;
     if (t - startT < WARM_MS) return;       /* loading never enters the average */
-    if (dt <= 0 || dt > 250) return;        /* tab switch / stall: not a frame */
-    feed(dt);
+    S.state = 'running';
+    if (dt <= 0 || dt > 2000) return;       /* tab switch / long stall: not a frame */
+    feed(Math.min(dt, 500));                /* a very slow device still counts as slow */
   }
 
   /* the game's own resize handler resets the pixel ratio; put ours back */
