@@ -6425,13 +6425,277 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
 })();
 
 
-/* Mountain King - Taxi Mode v2 (taxi-loop-v2)
+/* Mountain King - reusable street character (mk-char-v1)
+ *
+ * One low-poly character with a simple procedural walk rig, built to be reused:
+ * taxi passengers now, street pedestrians later. Everything is boxes and one
+ * cylinder, so a character costs a handful of draw calls.
+ *
+ * Usage from inside the game bundle:
+ *   var ch = window.__mkChar.spawn({ x: 10, z: 4, yaw: 0, coat: 0x2f5d8a });
+ *   ch.walkTo(x, z, { speed: 1.5, onArrive: function () { ... } });
+ *   ch.idle();
+ *   ch.remove();
+ *
+ * The module runs its own update loop while any character exists, so callers do
+ * not have to drive it from their own tick.
+ */
+(function mkChar () {
+  'use strict';
+
+  var CH = window.__mkChar = {
+    version: 'mk-char-v1', list: [], spawn: spawn, update: update, stats: { alive: 0, spawns: 0 }
+  };
+
+  var scene = null, timer = 0, lastT = 0;
+
+  /* three's classes come from the bundle scope (minified names) with a runtime
+   * fallback derived from live objects, so a rebuild with new names still works */
+  function resolve () {
+    var out = {};
+    try { if (typeof tA === 'function') out.Box = tA; } catch (e) {}
+    try { if (typeof cg === 'function') out.Cyl = cg; } catch (e) {}
+    try { if (typeof TA === 'function') out.Std = TA; } catch (e) {}
+    try { if (typeof OA === 'function') out.Mesh = OA; } catch (e) {}
+    try { if (typeof Og === 'function') out.Group = Og; } catch (e) {}
+    try { if (typeof mA === 'function') out.Color = mA; } catch (e) {}
+    var g = window.__game;
+    if (g && g.scene) {
+      var probe = null;
+      g.scene.traverse(function (o) { if (!probe && o.isMesh && o.material && o.material.isMeshStandardMaterial) probe = o; });
+      if (probe) {
+        if (!out.Mesh) out.Mesh = probe.constructor;
+        if (!out.Std) out.Std = probe.material.constructor;
+        if (!out.Color && probe.material.color) out.Color = probe.material.color.constructor;
+      }
+      if (!out.Group) out.Group = g.scene.constructor;
+    }
+    return out;
+  }
+
+  function material (T, color, rough, metal) {
+    var m = new T.Std({ color: color, roughness: rough == null ? 0.85 : rough, metalness: metal || 0 });
+    m.name = 'mkchar';
+    return m;
+  }
+
+  function box (T, w, h, d, mat) {
+    var m = new T.Mesh(new T.Box(w, h, d), mat);
+    m.castShadow = false;
+    m.receiveShadow = false;
+    return m;
+  }
+
+  function build (T, opts) {
+    var coat = opts.coat == null ? 0x2f5d8a : opts.coat;
+    var trouser = opts.trouser == null ? 0x22262e : opts.trouser;
+    var skin = opts.skin == null ? 0xc98d63 : opts.skin;
+    var hair = opts.hair == null ? 0x1b1a19 : opts.hair;
+
+    var root = new T.Group();
+    root.name = 'mk-char';
+
+    var mCoat = material(T, coat, 0.9);
+    var mTrouser = material(T, trouser, 0.95);
+    var mSkin = material(T, skin, 0.7);
+    var mHair = material(T, hair, 0.95);
+    var mShoe = material(T, 0x14161a, 0.9);
+
+    var hips = new T.Group();
+    hips.position.y = 0.92;
+    root.add(hips);
+
+    var pelvis = box(T, 0.34, 0.18, 0.22, mTrouser);
+    pelvis.position.y = 0.02;
+    hips.add(pelvis);
+
+    var torso = new T.Group();
+    torso.position.y = 0.11;
+    hips.add(torso);
+    var chest = box(T, 0.40, 0.56, 0.24, mCoat);
+    chest.position.y = 0.28;
+    torso.add(chest);
+    var shoulders = box(T, 0.46, 0.12, 0.24, mCoat);
+    shoulders.position.y = 0.52;
+    torso.add(shoulders);
+
+    var neck = box(T, 0.12, 0.08, 0.12, mSkin);
+    neck.position.y = 0.60;
+    torso.add(neck);
+    var head = box(T, 0.21, 0.24, 0.21, mSkin);
+    head.position.y = 0.76;
+    torso.add(head);
+    var cap = box(T, 0.225, 0.09, 0.225, mHair);
+    cap.position.y = 0.89;
+    torso.add(cap);
+
+    function limb (w, h, d, mat, px, py, pz) {
+      var pivot = new T.Group();
+      pivot.position.set(px, py, pz);
+      var m = box(T, w, h, d, mat);
+      m.position.y = -h / 2;
+      pivot.add(m);
+      return pivot;
+    }
+
+    var armL = limb(0.11, 0.58, 0.13, mCoat, -0.255, 0.50, 0);
+    var armR = limb(0.11, 0.58, 0.13, mCoat, 0.255, 0.50, 0);
+    torso.add(armL); torso.add(armR);
+    var handL = box(T, 0.10, 0.10, 0.12, mSkin); handL.position.y = -0.60; armL.add(handL);
+    var handR = box(T, 0.10, 0.10, 0.12, mSkin); handR.position.y = -0.60; armR.add(handR);
+
+    var legL = limb(0.15, 0.86, 0.17, mTrouser, -0.105, -0.02, 0);
+    var legR = limb(0.15, 0.86, 0.17, mTrouser, 0.105, -0.02, 0);
+    hips.add(legL); hips.add(legR);
+    var footL = box(T, 0.16, 0.09, 0.26, mShoe); footL.position.set(0, -0.88, 0.05); legL.add(footL);
+    var footR = box(T, 0.16, 0.09, 0.26, mShoe); footR.position.set(0, -0.88, 0.05); legR.add(footR);
+
+    /* cheap contact shadow so the feet do not float */
+    var disc = new T.Mesh(new T.Cyl(0.42, 0.42, 0.012, 14), material(T, 0x0a0d10, 1, 0));
+    disc.material.transparent = true;
+    disc.material.opacity = 0.26;
+    disc.position.y = 0.015;
+    disc.castShadow = false;
+    root.add(disc);
+
+    return { root: root, hips: hips, torso: torso, head: head, armL: armL, armR: armR, legL: legL, legR: legR };
+  }
+
+  function spawn (opts) {
+    opts = opts || {};
+    var g = window.__game;
+    if (!g || !g.scene) return null;
+    scene = g.scene;
+    var T = resolve();
+    if (!T.Box || !T.Std || !T.Mesh || !T.Group) return null;
+    var rig = build(T, opts);
+    rig.root.position.set(opts.x || 0, opts.y || 0, opts.z || 0);
+    rig.root.rotation.y = opts.yaw || 0;
+    scene.add(rig.root);
+
+    var ch = {
+      rig: rig, root: rig.root,
+      mode: 'idle', t: Math.random() * 6.28, speed: 1.4,
+      target: null, onArrive: null, phase: 0, removeAt: 0,
+      walkTo: function (x, z, o) {
+        o = o || {};
+        this.target = { x: x, z: z };
+        this.speed = o.speed || 1.4;
+        this.onArrive = o.onArrive || null;
+        this.mode = 'walk';
+        return this;
+      },
+      idle: function (yaw) {
+        this.target = null; this.onArrive = null; this.mode = 'idle';
+        if (yaw != null) this.root.rotation.y = yaw;
+        return this;
+      },
+      face: function (x, z) {
+        this.root.rotation.y = Math.atan2(x - this.root.position.x, z - this.root.position.z);
+        return this;
+      },
+      pos: function () { return { x: this.root.position.x, z: this.root.position.z }; },
+      setVisible: function (v) { this.root.visible = !!v; return this; },
+      remove: function () {
+        this.dead = true;
+        if (this.root.parent) this.root.parent.remove(this.root);
+        var i = CH.list.indexOf(this);
+        if (i >= 0) CH.list.splice(i, 1);
+        CH.stats.alive = CH.list.length;
+      }
+    };
+    CH.list.push(ch);
+    CH.stats.alive = CH.list.length;
+    CH.stats.spawns++;
+    start();
+    return ch;
+  }
+
+  function start () {
+    if (timer) return;
+    lastT = performance.now();
+    timer = setInterval(update, 33);
+  }
+
+  function stopIfIdle () {
+    if (CH.list.length === 0 && timer) { clearInterval(timer); timer = 0; }
+  }
+
+  function update () {
+    var now = performance.now();
+    var dt = Math.min(0.05, (now - lastT) / 1000);
+    lastT = now;
+    for (var i = CH.list.length - 1; i >= 0; i--) {
+      var ch = CH.list[i];
+      if (!ch || ch.dead) continue;
+      var r = ch.rig;
+      if (ch.mode === 'walk' && ch.target) {
+        var dx = ch.target.x - ch.root.position.x;
+        var dz = ch.target.z - ch.root.position.z;
+        var d = Math.hypot(dx, dz);
+        var step = ch.speed * dt;
+        if (d <= Math.max(step, 0.35)) {
+          ch.root.position.x = ch.target.x;
+          ch.root.position.z = ch.target.z;
+          ch.mode = 'idle';
+          ch.target = null;
+          var cb = ch.onArrive; ch.onArrive = null;
+          if (cb) cb(ch);
+        } else {
+          ch.root.position.x += dx / d * step;
+          ch.root.position.z += dz / d * step;
+          var want = Math.atan2(dx, dz);
+          var cur = ch.root.rotation.y;
+          var diff = ((want - cur + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+          ch.root.rotation.y = cur + diff * Math.min(1, dt * 9);
+        }
+        ch.phase += dt * ch.speed * 4.6;
+        var s = Math.sin(ch.phase);
+        r.legL.rotation.x = s * 0.62;
+        r.legR.rotation.x = -s * 0.62;
+        r.armL.rotation.x = -s * 0.52;
+        r.armR.rotation.x = s * 0.52;
+        r.hips.position.y = 0.92 + Math.abs(Math.cos(ch.phase)) * 0.035;
+        r.torso.rotation.x = 0.05;
+        r.torso.rotation.y = s * 0.06;
+      } else {
+        /* idle: settle the limbs, small breathing bob */
+        ch.t += dt;
+        var k = Math.min(1, dt * 6);
+        r.legL.rotation.x += (0 - r.legL.rotation.x) * k;
+        r.legR.rotation.x += (0 - r.legR.rotation.x) * k;
+        r.armL.rotation.x += (0 - r.armL.rotation.x) * k;
+        r.armR.rotation.x += (0 - r.armR.rotation.x) * k;
+        r.hips.position.y = 0.92 + Math.sin(ch.t * 1.6) * 0.008;
+        r.torso.rotation.x = 0.02;
+        r.torso.rotation.y = Math.sin(ch.t * 0.7) * 0.04;
+      }
+    }
+    stopIfIdle();
+  }
+
+  window.__mkCharClear = function () {
+    while (CH.list.length) CH.list[0].remove();
+  };
+})();
+
+/* Mountain King - Taxi Mode v3 (taxi-loop-v3)
  *
  * Runs inside the game bundle so it can use the road graph (ug) and the road
  * sampler (St). Everything it does is on the graph: a request is a point on a
  * road, a route is a chain of road sections found by Dijkstra, and the car is
  * guided along that chain. It never points at a straight line through
  * buildings and it never picks a destination the graph cannot reach.
+ *
+ * v3 changes:
+ *  - the hero car is dressed as a taxi while the mode is on: body repainted
+ *    (its own paint material cloned, so nothing else on the road changes) and a
+ *    lit roof sign added. Both come off again when the mode is switched off.
+ *  - a passenger: one reusable character (window.__mkChar) waits at the kerb at
+ *    the pickup, walks to the car and gets in, and at the drop-off steps out and
+ *    walks away before the fare is paid.
+ *  - starting a career level switches taxi mode off, so the taxi HUD never sits
+ *    over a level. Starting the mode from the menu drops into free roam first.
  *
  * v2 changes:
  *  - a job is only issued once a real route to the pickup (>= 60 m) and a real
@@ -6450,7 +6714,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   'use strict';
 
   var S = window.__taxi = {
-    version: 'taxi-loop-v2', state: 'off', request: null, route: null,
+    version: 'taxi-loop-v3', state: 'off', request: null, route: null,
     fare: 0, trips: 0, jobs: 0, error: null, graph: null, routeLen: null,
     target: null, tripKm: 0
   };
@@ -6561,7 +6825,15 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
       var p = St(sec, s);
       if (!p) continue;
       var d = Math.hypot(p.x - x, p.z - z);
-      if (d >= minD && d <= maxD) return { x: p.x, z: p.z, node: nearestNode(p.x, p.z) };
+      if (d >= minD && d <= maxD) {
+        var nx = 0, nz = 0;
+        var a = St(sec, Math.max(0, s - 3)), b = St(sec, Math.min(len, s + 3));
+        if (a && b) {
+          var tx = b.x - a.x, tz = b.z - a.z, tl = Math.hypot(tx, tz);
+          if (tl > 0.001) { nx = -tz / tl; nz = tx / tl; }
+        }
+        return { x: p.x, z: p.z, nx: nx, nz: nz, node: nearestNode(p.x, p.z) };
+      }
     }
     return null;
   }
@@ -6611,6 +6883,178 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
       var st = game.debugState();
       return { x: st.pos.x, z: st.pos.z, yaw: st.yaw || 0 };
     } catch (e) { return null; }
+  }
+
+
+  /* ------------------------------------------------------- three handles */
+  var T = null;
+  function resolveT () {
+    if (T) return T;
+    T = {};
+    try { if (typeof tA === 'function') T.Box = tA; } catch (e) {}
+    try { if (typeof cg === 'function') T.Cyl = cg; } catch (e) {}
+    try { if (typeof TA === 'function') T.Std = TA; } catch (e) {}
+    try { if (typeof OA === 'function') T.Mesh = OA; } catch (e) {}
+    try { if (typeof Og === 'function') T.Group = Og; } catch (e) {}
+    var probe = null;
+    if (game && game.scene) game.scene.traverse(function (o) {
+      if (!probe && o.isMesh && o.material && o.material.isMeshStandardMaterial) probe = o;
+    });
+    if (probe) {
+      if (!T.Mesh) T.Mesh = probe.constructor;
+      if (!T.Std) T.Std = probe.material.constructor;
+      if (probe.material.map && !T.Tex) T.Tex = probe.material.map.constructor;
+    }
+    return T;
+  }
+
+  function carRoot () {
+    if (!game || !game.scene) return null;
+    return game.scene.getObjectByName('supercar') || game.scene.getObjectByName('car') || null;
+  }
+
+  /* ------------------------------------------------------------ taxi look */
+  var look = { on: false, paint: null, originals: [], sign: null };
+
+  function paintMesh (mesh) {
+    var m = mesh.material;
+    if (!m) return;
+    if (Array.isArray(m)) { for (var i = 0; i < m.length; i++) paintMesh({ material: m[i] }); return; }
+    if ((m.name || '') !== 'paint') return;
+    if (!look.paint) {
+      look.paint = m.clone();
+      look.paint.color.setHex(0xf7c948);
+      look.paint.metalness = Math.min(0.35, m.metalness == null ? 0.35 : m.metalness);
+      look.paint.roughness = 0.34;
+      look.paint.name = 'mk-taxi-paint';
+    }
+    look.originals.push({ mesh: mesh, mat: m });
+    mesh.material = look.paint;
+  }
+
+  function signTexture (Tex) {
+    if (!Tex) return null;
+    try {
+      var cv = document.createElement('canvas');
+      cv.width = 256; cv.height = 96;
+      var c = cv.getContext('2d');
+      c.fillStyle = '#f7c948'; c.fillRect(0, 0, 256, 96);
+      c.fillStyle = '#111418';
+      c.font = '700 62px system-ui, -apple-system, sans-serif';
+      c.textAlign = 'center'; c.textBaseline = 'middle';
+      c.fillText('TAXI', 128, 52);
+      var t = new Tex(cv);
+      t.needsUpdate = true;
+      return t;
+    } catch (e) { return null; }
+  }
+
+  function applyLook () {
+    if (look.on) return true;
+    var car = carRoot();
+    var K = resolveT();
+    S.lookWhy = { car: !!car, mesh: !!K.Mesh, std: !!K.Std, box: !!K.Box, cyl: !!K.Cyl, tex: !!K.Tex, group: !!K.Group };
+    if (!car || !K.Mesh || !K.Std || !K.Box || !K.Group) return false;
+
+    car.traverse(function (o) { if (o.isMesh) paintMesh(o); });
+
+    /* roof sign: measure the car, then sit the sign on the top of the roof */
+    car.updateMatrixWorld(true);
+    var mnx = 1e9, mny = 1e9, mnz = 1e9, mxx = -1e9, mxy = -1e9, mxz = -1e9;
+    car.traverse(function (o) {
+      if (!o.isMesh || !o.geometry) return;
+      o.geometry.computeBoundingBox();
+      var bb = o.geometry.boundingBox;
+      if (!bb) return;
+      var e = o.matrixWorld.elements;
+      var cs = [[bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.min.y, bb.min.z], [bb.min.x, bb.max.y, bb.min.z], [bb.min.x, bb.min.y, bb.max.z],
+                [bb.max.x, bb.max.y, bb.min.z], [bb.max.x, bb.min.y, bb.max.z], [bb.min.x, bb.max.y, bb.max.z], [bb.max.x, bb.max.y, bb.max.z]];
+      for (var i = 0; i < 8; i++) {
+        var c = cs[i];
+        var x = e[0] * c[0] + e[4] * c[1] + e[8] * c[2] + e[12];
+        var y = e[1] * c[0] + e[5] * c[1] + e[9] * c[2] + e[13];
+        var z = e[2] * c[0] + e[6] * c[1] + e[10] * c[2] + e[14];
+        if (x < mnx) mnx = x; if (y < mny) mny = y; if (z < mnz) mnz = z;
+        if (x > mxx) mxx = x; if (y > mxy) mxy = y; if (z > mxz) mxz = z;
+      }
+    });
+    if (!(mxy > -1e8)) return;
+    var V = car.position.constructor;
+    var roofWorld = new V((mnx + mxx) / 2, mxy + 0.02, (mnz + mxz) / 2);
+    var roofLocal = car.worldToLocal(roofWorld.clone ? roofWorld.clone() : roofWorld);
+
+    var grp = new K.Group();
+    grp.name = 'mk-taxi-sign';
+    grp.position.copy ? grp.position.copy(roofLocal) : grp.position.set(roofLocal.x, roofLocal.y, roofLocal.z);
+
+    var yellow = new K.Std({ color: 0xf7c948, emissive: 0x6b4a00, emissiveIntensity: 0.55, roughness: 0.5, metalness: 0.05 });
+    yellow.name = 'mk-taxi-sign-mat';
+    var base = new K.Mesh(new K.Box(0.92, 0.05, 0.34), new K.Std({ color: 0x14161a, roughness: 0.7, metalness: 0.2 }));
+    base.position.y = 0.025;
+    base.castShadow = false;
+    grp.add(base);
+
+    var tex = signTexture(K.Tex);
+    var faceMat = yellow;
+    if (tex) {
+      faceMat = new K.Std({ map: tex, color: 0xffffff, emissive: 0x3a2600, emissiveIntensity: 0.45, roughness: 0.55, metalness: 0.02 });
+      faceMat.name = 'mk-taxi-sign-face';
+    }
+    var body = new K.Mesh(new K.Box(0.86, 0.26, 0.30), [yellow, yellow, yellow, yellow, faceMat, faceMat]);
+    body.position.y = 0.18;
+    body.castShadow = false;
+    grp.add(body);
+
+    car.add(grp);
+    look.sign = grp;
+    look.on = true;
+    S.look = true;
+    return true;
+  }
+
+  function revertLook () {
+    if (!look.on) return;
+    for (var i = 0; i < look.originals.length; i++) {
+      var o = look.originals[i];
+      if (o && o.mesh) o.mesh.material = o.mat;
+    }
+    look.originals.length = 0;
+    if (look.sign && look.sign.parent) look.sign.parent.remove(look.sign);
+    look.sign = null;
+    look.paint = null;
+    look.on = false;
+    S.look = false;
+  }
+
+  /* ------------------------------------------------------------ passenger */
+  var pax = null, lookPending = false;
+
+  function kerbPoint (p, side) {
+    var nx = p.nx || 0, nz = p.nz || 0;
+    if (!nx && !nz) { nx = 1; nz = 0; }
+    var off = (side || 1) * 2.6;
+    return { x: p.x + nx * off, z: p.z + nz * off };
+  }
+
+  function spawnPax (pt, faceX, faceZ) {
+    if (!window.__mkChar) return null;
+    if (pax) { pax.remove(); pax = null; }
+    pax = window.__mkChar.spawn({ x: pt.x, z: pt.z, coat: 0x2f5d8a, trouser: 0x24262c, skin: 0xc98d63, hair: 0x1b1a19 });
+    if (pax) {
+      pax.idle();
+      if (faceX != null) pax.face(faceX, faceZ);
+    }
+    return pax;
+  }
+
+  function dropPax () {
+    if (pax) { pax.remove(); pax = null; }
+  }
+
+  function carSidePoint (pos, p) {
+    var nx = p.nx || 0, nz = p.nz || 0;
+    if (!nx && !nz) { nx = 1; nz = 0; }
+    return { x: pos.x + nx * 1.6, z: pos.z + nz * 1.6 };
   }
 
   /* A job only exists if both legs are real road routes. Tries several times
@@ -6666,6 +7110,9 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     S.target = plan.req.pickup;
     S.tripKm = 0;
     S.error = null;
+    if (!applyLook()) lookPending = true;
+    var kerb = kerbPoint(plan.req.pickup, 1);
+    spawnPax(kerb, plan.req.pickup.x, plan.req.pickup.z);
     setStatus('TAXI \u00b7 pickup ' + fmtDist(Math.hypot(S.target.x - carPos().x, S.target.z - carPos().z)), fareLine());
     arrow.style.display = 'block';
     S.state = 'to-pickup';
@@ -6676,6 +7123,14 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     if (!buildGraph()) { S.error = 'no-graph'; return; }
     game = window.__game;
     if (!game) { S.error = 'no-game'; return; }
+    /* the menu is a pause screen: taxi mode is a free-roam mode, so start there */
+    try {
+      var mk = window.__mk;
+      if (mk && (mk.state === 'menu' || mk.state === 'boot')) {
+        var free = document.getElementById('mk-free');
+        if (free) free.click();
+      }
+    } catch (e) {}
     buildHud();
     hookMap();
     S.fare = 0; S.trips = 0; S.jobs = 0; S.tripKm = 0; S.routeLen = null;
@@ -6694,6 +7149,9 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   function stop () {
     S.state = 'off';
     trip = null; S.request = null; S.route = null; S.target = null; S.routeLen = null;
+    dropPax();
+    revertLook();
+    lookPending = false;
     if (hud) hud.style.display = 'none';
     if (arrow) arrow.style.display = 'none';
     repaintMap();
@@ -6832,7 +7290,64 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     try { tickBody(now); } catch (e) { S.lastErr = String((e && e.message) || e); }
   }
 
+  function levelBusy () {
+    try {
+      var mk = window.__mk;
+      if (!mk || !mk.state) return false;
+      return mk.state === 'playing' || mk.state === 'complete' || mk.state === 'failed';
+    } catch (e) { return false; }
+  }
+
+  /* the passenger reaches the car: get in, switch guidance to the destination */
+  function boardPassenger () {
+    if (S.state !== 'boarding') return;
+    var pos = carPos();
+    if (pos) {
+      var d = Math.hypot(trip.pickup.x - pos.x, trip.pickup.z - pos.z);
+      if (d > 45) {
+        /* the car drove off: back to waiting at the kerb */
+        S.state = 'to-pickup';
+        if (pax) {
+          var k = kerbPoint(trip.pickup, 1);
+          pax.walkTo(k.x, k.z, { speed: 1.5 });
+        }
+        return;
+      }
+      if (d > 14 && pax) {
+        var sp = carSidePoint(pos, trip.pickup);
+        pax.walkTo(sp.x, sp.z, { speed: 1.9, onArrive: boardPassenger });
+        return;
+      }
+    }
+    if (pax) { pax.remove(); pax = null; }
+    S.state = 'to-drop';
+    S.request.status = 'aboard';
+    S.target = trip.drop;
+    var poly = routeTo(trip.drop);
+    if (poly) { S.route = poly; S.routeLen = Math.round(poly.length); }
+    else { S.route = S.dropRoute; S.routeLen = S.dropLen; }
+    S.tripKm = 0;
+    setStatus('Passenger aboard \u00b7 drop-off ' + fmtDist(Math.hypot(S.target.x - carPos().x, S.target.z - carPos().z)), fareLine());
+    repaintMap();
+  }
+
+  /* the passenger gets out and walks off, and the fare is paid */
+  function dropPassenger () {
+    var pos = carPos() || { x: trip.drop.x, z: trip.drop.z };
+    var sp = carSidePoint(pos, trip.drop);
+    spawnPax(sp, pos.x, pos.z);
+    if (pax) {
+      var k = kerbPoint(trip.drop, 1);
+      pax.walkTo(k.x, k.z, { speed: 1.35 });
+      pax.onArrive = null;
+    }
+    completeTrip();
+    nextRequestAt = performance.now() + 3500;
+  }
+
   function tickBody (now) {
+    if (levelBusy()) { stop(); return; }
+    if (lookPending && !look.on) { if (applyLook()) lookPending = false; }
     var pos = carPos();
     if (!pos) return;
     if (S.state === 'waiting') {
@@ -6845,7 +7360,10 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     var d = Math.hypot(dx, dz);
     if (distEl) distEl.textContent = fmtDist(d);
     if (statusEl) {
-      statusEl.textContent = (S.state === 'to-drop' ? 'Passenger aboard \u00b7 drop-off ' : 'TAXI \u00b7 pickup ') + fmtDist(d);
+      var head = S.state === 'to-drop' ? 'Passenger aboard \u00b7 drop-off '
+        : S.state === 'boarding' ? 'Passenger on the way \u00b7 '
+        : 'TAXI \u00b7 pickup ';
+      statusEl.textContent = head + fmtDist(d);
     }
     var tri = arrow && arrow.querySelector('#mk-taxi-tri');
     if (tri) {
@@ -6858,20 +7376,14 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
     }
     S.lastX = pos.x; S.lastZ = pos.z;
 
-    if (d < ARRIVE) {
-      if (S.state === 'to-pickup') {
-        S.state = 'to-drop';
-        S.request.status = 'aboard';
-        S.target = trip.drop;
-        var poly = routeTo(trip.drop);
-        if (poly) { S.route = poly; S.routeLen = Math.round(poly.length); }
-        else { S.route = S.dropRoute; S.routeLen = S.dropLen; }
-        S.tripKm = 0;
-        setStatus('Passenger aboard \u00b7 drop-off ' + fmtDist(Math.hypot(S.target.x - pos.x, S.target.z - pos.z)), fareLine());
-        repaintMap();
-      } else if (S.state === 'to-drop') {
-        completeTrip();
-      }
+    if (S.state === 'to-pickup' && d < 18) {
+      S.state = 'boarding';
+      var sp = carSidePoint(pos, trip.pickup);
+      if (pax) pax.walkTo(sp.x, sp.z, { speed: 1.7, onArrive: boardPassenger });
+      else boardPassenger();
+    } else if (S.state === 'to-drop' && d < 16) {
+      S.state = 'dropping';
+      dropPassenger();
     }
   }
 
