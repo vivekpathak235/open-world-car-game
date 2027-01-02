@@ -6424,6 +6424,493 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
   }, 250);
 })();
 
+
+/* Mountain King - Taxi Mode v2 (taxi-loop-v2)
+ *
+ * Runs inside the game bundle so it can use the road graph (ug) and the road
+ * sampler (St). Everything it does is on the graph: a request is a point on a
+ * road, a route is a chain of road sections found by Dijkstra, and the car is
+ * guided along that chain. It never points at a straight line through
+ * buildings and it never picks a destination the graph cannot reach.
+ *
+ * v2 changes:
+ *  - a job is only issued once a real route to the pickup (>= 60 m) and a real
+ *    route to the drop (>= 150 m) both exist; otherwise it draws another job.
+ *    No job can ever appear with an empty route or a 0 m pickup.
+ *  - the route is drawn as a line on the minimap (and on the full world map).
+ *  - the trip counter counts completed trips only (request ids use their own
+ *    counter, which is what was inflating it).
+ *  - the HUD distance is live, not the length captured when the job started.
+ *
+ * The loop: TAXI MODE -> job (pickup + destination) -> drive to the pickup
+ * -> passenger aboard -> drive to the destination -> fare -> next job ->
+ * exit back to free roam.
+ */
+(function mkTaxi () {
+  'use strict';
+
+  var S = window.__taxi = {
+    version: 'taxi-loop-v2', state: 'off', request: null, route: null,
+    fare: 0, trips: 0, jobs: 0, error: null, graph: null, routeLen: null,
+    target: null, tripKm: 0
+  };
+
+  var MIN_PICKUP_ROUTE = 60;    /* m of road between the car and the pickup */
+  var MIN_DROP_ROUTE = 150;     /* m of road between the pickup and the drop  */
+  var ARRIVE = 12;              /* m, how close counts as arrived            */
+
+  var G = null, adj = null, nodesById = null;
+  var game = null;
+  var hud = null, arrow = null, distEl = null, statusEl = null, fareEl = null;
+  var last = 0, trip = null, nextRequestAt = 0, mapCaptionM = 700;
+
+  /* ---------------------------------------------------------------- graph */
+  function buildGraph () {
+    if (adj) return true;
+    if (typeof ug !== 'function' || typeof St !== 'function') return false;
+    G = ug();
+    if (!G || !G.sections || !G.sections.length) return false;
+    adj = {};
+    nodesById = {};
+    var i;
+    for (i = 0; i < G.nodes.length; i++) { nodesById[G.nodes[i].id] = G.nodes[i]; adj[G.nodes[i].id] = []; }
+    for (i = 0; i < G.sections.length; i++) {
+      var sec = G.sections[i];
+      if (!sec.from || !sec.to) continue;
+      var len = sec.points && sec.points.length ? sec.points[sec.points.length - 1].s : 0;
+      if (!adj[sec.from.id] || !adj[sec.to.id]) continue;
+      adj[sec.from.id].push({ node: sec.to.id, section: sec, forward: true, cost: len });
+      adj[sec.to.id].push({ node: sec.from.id, section: sec, forward: false, cost: len });
+    }
+    S.graph = { nodes: G.nodes.length, sections: G.sections.length };
+    return true;
+  }
+
+  function nearestNode (x, z) {
+    var best = null, bd = Infinity;
+    for (var i = 0; i < G.nodes.length; i++) {
+      var n = G.nodes[i];
+      var d = (n.x - x) * (n.x - x) + (n.z - z) * (n.z - z);
+      if (d < bd) { bd = d; best = n; }
+    }
+    return best;
+  }
+
+  /* Dijkstra over sections; returns the chain of {section, forward} or null */
+  function findPath (fromId, toId) {
+    if (!adj || !adj[fromId] || !adj[toId]) return null;
+    if (fromId === toId) return null;                 /* no route worth offering */
+    var dist = {}, prev = {}, seen = {}, open = [];
+    dist[fromId] = 0; open.push(fromId);
+    while (open.length) {
+      var bi = 0;
+      for (var i = 1; i < open.length; i++) if (dist[open[i]] < dist[open[bi]]) bi = i;
+      var cur = open.splice(bi, 1)[0];
+      if (seen[cur]) continue;
+      seen[cur] = 1;
+      if (cur === toId) break;
+      var edges = adj[cur];
+      for (var k = 0; k < edges.length; k++) {
+        var e = edges[k];
+        var nd = dist[cur] + e.cost;
+        if (dist[e.node] === undefined || nd < dist[e.node]) {
+          dist[e.node] = nd; prev[e.node] = { from: cur, edge: e };
+          open.push(e.node);
+        }
+      }
+    }
+    if (dist[toId] === undefined) return null;
+    var chain = [], step = toId;
+    while (step !== fromId) {
+      var p = prev[step];
+      if (!p) return null;
+      chain.unshift(p.edge);
+      step = p.from;
+    }
+    return chain.length ? chain : null;
+  }
+
+  /* polyline for a chain, resampled every ~12 m so the line follows the road */
+  function chainPoints (chain) {
+    if (!chain || !chain.length) return null;
+    var pts = [], total = 0;
+    for (var i = 0; i < chain.length; i++) {
+      var e = chain[i];
+      var len = e.cost;
+      if (!(len > 0)) continue;
+      var stepN = Math.max(2, Math.ceil(len / 12));
+      for (var j = 0; j <= stepN; j++) {
+        var s = e.forward ? (len * j / stepN) : (len * (1 - j / stepN));
+        var p = St(e.section, s);
+        if (p && isFinite(p.x) && isFinite(p.z)) pts.push({ x: p.x, z: p.z });
+      }
+      total += len;
+    }
+    if (pts.length < 2 || !(total > 0)) return null;
+    return { points: pts, length: total };
+  }
+
+  /* a random point on the graph, at least minD and at most maxD from (x,z) */
+  function randomRoadPoint (x, z, minD, maxD) {
+    for (var tries = 0; tries < 200; tries++) {
+      var sec = G.sections[(Math.random() * G.sections.length) | 0];
+      if (!sec || !sec.points || !sec.points.length) continue;
+      var len = sec.points[sec.points.length - 1].s;
+      if (!(len > 20)) continue;
+      var s = 10 + Math.random() * (len - 20);
+      var p = St(sec, s);
+      if (!p) continue;
+      var d = Math.hypot(p.x - x, p.z - z);
+      if (d >= minD && d <= maxD) return { x: p.x, z: p.z, node: nearestNode(p.x, p.z) };
+    }
+    return null;
+  }
+
+  /* ---------------------------------------------------------------- HUD */
+  function buildHud () {
+    if (hud) return;
+    hud = document.createElement('div');
+    hud.id = 'mk-taxi';
+    hud.style.cssText = 'position:fixed;left:50%;top:56px;transform:translateX(-50%);z-index:12;display:none;' +
+      'background:#0b1a1ee6;border:1px solid #2a5560;border-radius:12px;padding:8px 12px;' +
+      'font:12px/1.35 system-ui,-apple-system,sans-serif;color:#b9e6ef;text-align:center;max-width:88vw';
+    hud.innerHTML = '<div id="mk-taxi-status" style="font-weight:600;color:#3fe0ff"></div>' +
+                    '<div id="mk-taxi-fare" style="opacity:.85"></div>';
+    document.body.appendChild(hud);
+    statusEl = hud.querySelector('#mk-taxi-status');
+    fareEl = hud.querySelector('#mk-taxi-fare');
+
+    arrow = document.createElement('div');
+    arrow.id = 'mk-taxi-arrow';
+    arrow.style.cssText = 'position:fixed;right:10px;top:44%;z-index:12;display:none;width:56px;padding:7px 4px;' +
+      'border-radius:12px;background:#0b1a1ed9;text-align:center;color:#3fe0ff;font:11px/1.1 system-ui,sans-serif';
+    arrow.innerHTML = '<div id="mk-taxi-tri" style="font-size:22px;line-height:1">&#9650;</div>' +
+                      '<div id="mk-taxi-dist" style="color:#b9e6ef;font-variant-numeric:tabular-nums">--</div>';
+    document.body.appendChild(arrow);
+    distEl = arrow.querySelector('#mk-taxi-dist');
+  }
+
+  function setStatus (a, b) {
+    if (!hud) return;
+    hud.style.display = 'block';
+    if (statusEl) statusEl.textContent = a || '';
+    if (fareEl) fareEl.textContent = b || '';
+  }
+
+  function fareLine () {
+    return 'Fare \u20b9' + S.fare + ' \u00b7 ' + S.trips + (S.trips === 1 ? ' trip' : ' trips');
+  }
+
+  function fmtDist (d) {
+    return d > 950 ? (d / 1000).toFixed(1) + ' km' : Math.round(d / 10) * 10 + ' m';
+  }
+
+  /* ------------------------------------------------------------- request */
+  function carPos () {
+    try {
+      var st = game.debugState();
+      return { x: st.pos.x, z: st.pos.z, yaw: st.yaw || 0 };
+    } catch (e) { return null; }
+  }
+
+  /* A job only exists if both legs are real road routes. Tries several times
+   * and returns null rather than shipping a job the graph cannot serve. */
+  function planRequest (pos) {
+    if (!pos) return null;
+    var fromNode = nearestNode(pos.x, pos.z);
+    if (!fromNode) return null;
+    for (var attempt = 0; attempt < 16; attempt++) {
+      var pickup = randomRoadPoint(pos.x, pos.z, 120, 420);
+      if (!pickup || !pickup.node) continue;
+      var chain = findPath(fromNode.id, pickup.node.id);
+      var poly = chainPoints(chain);
+      if (!poly || poly.length < MIN_PICKUP_ROUTE) continue;
+
+      var drop = randomRoadPoint(pickup.x, pickup.z, 350, 1100);
+      if (!drop || !drop.node) continue;
+      var dchain = findPath(pickup.node.id, drop.node.id);
+      var dpoly = chainPoints(dchain);
+      if (!dpoly || dpoly.length < MIN_DROP_ROUTE) continue;
+
+      return {
+        req: {
+          id: 'P' + (++S.jobs) + '-' + ((Math.random() * 900 + 100) | 0),
+          pickup: pickup, drop: drop,
+          pickupNode: pickup.node.id, dropNode: drop.node.id
+        },
+        route: poly, routeLen: Math.round(poly.length),
+        dropRoute: dpoly, dropLen: Math.round(dpoly.length)
+      };
+    }
+    return null;
+  }
+
+  function routeTo (target) {
+    var pos = carPos();
+    if (!pos || !target) return null;
+    var from = nearestNode(pos.x, pos.z);
+    var to = target.node ? target.node.id : nearestNode(target.x, target.z).id;
+    var poly = chainPoints(findPath(from.id, to));
+    if (!poly || poly.length < 40) return null;
+    return poly;
+  }
+
+  /* ---------------------------------------------------------------- state */
+  function begin (plan) {
+    trip = plan.req;
+    S.request = { id: plan.req.id, pickup: plan.req.pickup, drop: plan.req.drop, status: 'to-pickup' };
+    S.route = plan.route;
+    S.routeLen = plan.routeLen;
+    S.dropRoute = plan.dropRoute;
+    S.dropLen = plan.dropLen;
+    S.target = plan.req.pickup;
+    S.tripKm = 0;
+    S.error = null;
+    setStatus('TAXI \u00b7 pickup ' + fmtDist(Math.hypot(S.target.x - carPos().x, S.target.z - carPos().z)), fareLine());
+    arrow.style.display = 'block';
+    S.state = 'to-pickup';
+    repaintMap();
+  }
+
+  function start () {
+    if (!buildGraph()) { S.error = 'no-graph'; return; }
+    game = window.__game;
+    if (!game) { S.error = 'no-game'; return; }
+    buildHud();
+    hookMap();
+    S.fare = 0; S.trips = 0; S.jobs = 0; S.tripKm = 0; S.routeLen = null;
+    var plan = planRequest(carPos());
+    if (!plan) {
+      S.error = 'no-request';
+      S.state = 'waiting';
+      nextRequestAt = performance.now() + 1500;
+      setStatus('No job on this stretch \u00b7 looking\u2026', fareLine());
+      arrow.style.display = 'none';
+      return;
+    }
+    begin(plan);
+  }
+
+  function stop () {
+    S.state = 'off';
+    trip = null; S.request = null; S.route = null; S.target = null; S.routeLen = null;
+    if (hud) hud.style.display = 'none';
+    if (arrow) arrow.style.display = 'none';
+    repaintMap();
+  }
+
+  function completeTrip () {
+    var km = (S.tripKm || 0);
+    var fare = 40 + Math.round(km * 18);
+    S.fare += fare;
+    S.trips++;
+    setStatus('Trip done \u00b7 \u20b9' + fare, 'Total \u20b9' + S.fare + ' \u00b7 ' + S.trips + (S.trips === 1 ? ' trip' : ' trips'));
+    S.state = 'waiting';
+    S.route = null; S.target = null;
+    repaintMap();
+    nextRequestAt = performance.now() + 2500;
+  }
+
+  function nextRequest () {
+    var pos = carPos();
+    var plan = planRequest(pos);
+    if (!plan) { S.state = 'waiting'; nextRequestAt = performance.now() + 1500; return; }
+    begin(plan);
+  }
+
+  /* ---------------------------------------------------------- map line */
+  function repaintMap () {
+    var mm = window.__minimap;
+    if (mm) { mm.lastX = Infinity; mm.lastZ = Infinity; }
+  }
+
+  function hookMap () {
+    var mm = window.__minimap;
+    if (!mm || mm.__taxiHooked) return;
+    if (typeof mm.draw !== 'function') return;
+    mm.__taxiHooked = true;
+    try {
+      var cap = mm.root && mm.root.querySelector ? mm.root.querySelector('.map-caption') : null;
+      var m = cap && /(\d+)\s*m/.exec(cap.textContent || '');
+      if (m) mapCaptionM = parseInt(m[1], 10) || 700;
+    } catch (e) {}
+    var drawMini = mm.draw;
+    mm.draw = function () {
+      var r = drawMini.apply(mm, arguments);
+      try { paintMini(mm); } catch (e) {}
+      return r;
+    };
+    if (typeof mm.drawFull === 'function') {
+      var drawFull = mm.drawFull;
+      mm.drawFull = function () {
+        var r = drawFull.apply(mm, arguments);
+        try { paintFull(mm); } catch (e) {}
+        return r;
+      };
+    }
+  }
+
+  function routeForDraw () {
+    if (S.state === 'off' || S.state === 'waiting') return null;
+    if (!S.route || !S.route.points || S.route.points.length < 2) return null;
+    if (!game) return null;
+    var st;
+    try { st = game.debugState(); } catch (e) { return null; }
+    if (!st || !st.ready || !st.pos) return null;
+    return { pts: S.route.points, pos: st.pos, target: S.target };
+  }
+
+  function strokeLine (ctx, map, scale) {
+    var i, X, Y, p = map.pts;
+    ctx.beginPath();
+    for (i = 0; i < p.length; i++) {
+      X = map.px(p[i].x); Y = map.py(p[i].z);
+      if (i) ctx.lineTo(X, Y); else ctx.moveTo(X, Y);
+    }
+    ctx.strokeStyle = 'rgba(4,18,24,0.75)';
+    ctx.lineWidth = 5.2 * scale;
+    ctx.stroke();
+    ctx.strokeStyle = '#3fe0ff';
+    ctx.lineWidth = 2.6 * scale;
+    ctx.stroke();
+    if (map.target) {
+      var tx = map.px(map.target.x), ty = map.py(map.target.z);
+      ctx.beginPath();
+      ctx.arc(tx, ty, 4.4 * scale, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffd54a';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(4,18,24,0.85)';
+      ctx.lineWidth = 1.3 * scale;
+      ctx.stroke();
+    }
+  }
+
+  function paintMini (mm) {
+    var map = routeForDraw();
+    if (!map) return;
+    var cv = mm.canvas;
+    if (!cv || !cv.width) return;
+    var ctx = cv.getContext('2d');
+    if (!ctx) return;
+    var Q = cv.width, sc = Q / mapCaptionM, pos = map.pos;
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    strokeLine(ctx, {
+      pts: map.pts,
+      px: function (x) { return Q / 2 + (x - pos.x) * sc; },
+      py: function (z) { return Q / 2 + (z - pos.z) * sc; },
+      target: map.target
+    }, Q / 112);
+    ctx.restore();
+  }
+
+  function paintFull (mm) {
+    var map = routeForDraw();
+    if (!map) return;
+    var cv = mm.full;
+    if (!cv || !cv.width) return;
+    var ctx = cv.getContext('2d');
+    if (!ctx) return;
+    var I = cv.width, sx = I / 4000, sz = I / 5000;
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    strokeLine(ctx, {
+      pts: map.pts,
+      px: function (x) { return (x + 2000) * sx; },
+      py: function (z) { return (z + 2000) * sz; },
+      target: map.target
+    }, I / 360);
+    ctx.restore();
+  }
+
+  /* -------------------------------------------------------------- update */
+  function tick (now) {
+    if (S.state === 'off') return;
+    S.ticks = (S.ticks || 0) + 1;
+    try { tickBody(now); } catch (e) { S.lastErr = String((e && e.message) || e); }
+  }
+
+  function tickBody (now) {
+    var pos = carPos();
+    if (!pos) return;
+    if (S.state === 'waiting') {
+      if (now >= nextRequestAt) nextRequest();
+      return;
+    }
+    var target = S.target;
+    if (!target) return;
+    var dx = target.x - pos.x, dz = target.z - pos.z;
+    var d = Math.hypot(dx, dz);
+    if (distEl) distEl.textContent = fmtDist(d);
+    if (statusEl) {
+      statusEl.textContent = (S.state === 'to-drop' ? 'Passenger aboard \u00b7 drop-off ' : 'TAXI \u00b7 pickup ') + fmtDist(d);
+    }
+    var tri = arrow && arrow.querySelector('#mk-taxi-tri');
+    if (tri) {
+      var rel = Math.atan2(dx, dz) - pos.yaw;
+      tri.style.transform = 'rotate(' + (-rel * 180 / Math.PI).toFixed(1) + 'deg)';
+    }
+    /* distance travelled while a passenger is aboard, for the fare */
+    if (S.state === 'to-drop') {
+      S.tripKm = (S.tripKm || 0) + (Math.hypot(pos.x - (S.lastX || pos.x), pos.z - (S.lastZ || pos.z)) / 1000);
+    }
+    S.lastX = pos.x; S.lastZ = pos.z;
+
+    if (d < ARRIVE) {
+      if (S.state === 'to-pickup') {
+        S.state = 'to-drop';
+        S.request.status = 'aboard';
+        S.target = trip.drop;
+        var poly = routeTo(trip.drop);
+        if (poly) { S.route = poly; S.routeLen = Math.round(poly.length); }
+        else { S.route = S.dropRoute; S.routeLen = S.dropLen; }
+        S.tripKm = 0;
+        setStatus('Passenger aboard \u00b7 drop-off ' + fmtDist(Math.hypot(S.target.x - pos.x, S.target.z - pos.z)), fareLine());
+        repaintMap();
+      } else if (S.state === 'to-drop') {
+        completeTrip();
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------- install */
+  function addButton () {
+    var menu = document.getElementById('mk-menu');
+    if (!menu || document.getElementById('mk-taxi-btn')) return;
+    var b = document.createElement('button');
+    b.className = 'mk-btn';
+    b.id = 'mk-taxi-btn';
+    b.type = 'button';
+    b.textContent = 'TAXI MODE';
+    b.style.marginLeft = '8px';
+    b.addEventListener('click', function () {
+      if (S.state === 'off') { start(); }
+      else { stop(); }
+    });
+    var free = document.getElementById('mk-free');
+    if (free && free.parentNode) free.parentNode.insertBefore(b, free.nextSibling);
+    else menu.appendChild(b);
+  }
+
+  var iv = setInterval(function () {
+    game = window.__game;
+    if (game && game.scene) {
+      addButton();
+      hookMap();
+      if (!buildGraph()) return;
+      clearInterval(iv);
+      /* the menu and the minimap are built by the game after us: keep trying */
+      setInterval(function () { addButton(); hookMap(); }, 800);
+      setInterval(function () { tick(performance.now()); }, 120);
+    }
+  }, 500);
+
+  window.__taxiStart = start;
+  window.__taxiStop = stop;
+})();
+
 </script>
     <style>#mini-map{box-sizing:content-box;position:fixed;left:max(12px,env(safe-area-inset-left));top:50px;width:112px;height:132px;padding:0;border:2px solid #cad7c7;border-radius:9px;overflow:hidden;background:#243b36;color:#fff;z-index:9;touch-action:manipulation;box-shadow:0 3px 12px #14251b65;cursor:pointer}#mini-map canvas{position:static;display:block;width:112px;height:112px;max-width:none;pointer-events:none}#mini-map .map-player{position:absolute;left:56px;top:56px;display:block;width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-bottom:15px solid #ffdd75;filter:drop-shadow(0 1px 2px #10231a);transform-origin:50% 50%;pointer-events:none}#mini-map .map-north{position:absolute;left:7px;top:3px;font:700 11px system-ui;text-shadow:0 1px 3px #14251b}#mini-map .map-caption{display:block;height:20px;background:#243b36;font:600 10px/20px system-ui;letter-spacing:.06em}.has-minimap #touch .reset{left:136px;top:52px;width:44px;height:44px}.has-minimap #stamp{left:144px;max-width:calc(100vw - 460px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#staging-map-tools{position:fixed;left:190px;top:57px;z-index:10;font:12px system-ui;color:#f5f5e8}#staging-map-tools>summary{list-style:none;border:1px solid #a6bead;border-radius:5px;padding:7px 10px;background:#243b36e8;cursor:pointer;min-height:18px}#staging-map-tools>summary:after{content:" ▾"}#staging-map-tools[open]>summary:after{content:" ▴"}#staging-map-tools #map-phase-note{position:absolute!important;left:-54px!important;top:46px!important;transform:none!important;width:min(340px,calc(100vw - 160px))!important;max-width:none!important;max-height:65vh;overflow:auto;box-sizing:border-box;padding:10px!important;background:#15231df5!important}#staging-map-tools select{max-width:100%}#world-map{padding:14px;border:1px solid #7f9b87;border-radius:12px;background:#1b302a;color:#f4f4df;max-width:calc(100vw - 24px);max-height:calc(100dvh - 20px);box-sizing:border-box;font:13px system-ui;overflow:hidden;box-shadow:0 8px 50px #081810b0}#world-map::backdrop{background:#10221de8}#world-map header{display:flex;align-items:center;justify-content:space-between;gap:20px}#world-map h2{font-size:20px;margin:1px 0 0}#world-map small{font-size:9px;letter-spacing:.1em;color:#b2c4ae}#world-map button{font:600 12px system-ui;min-width:60px;min-height:44px;border:1px solid #91a58c;border-radius:5px;background:#314b3d;color:#fff;padding:6px 10px}#world-map canvas{position:static;display:block;border-radius:5px;border:1px solid #78917c;max-width:100%;object-fit:contain}#world-map .map-pause-note{font-size:11px;margin:4px 0 8px;color:#d4d9bd}#world-map .map-coordinates{display:inline-block;margin:6px 10px 0 0;font-size:11px;font-variant-numeric:tabular-nums}#world-map .map-legend{display:inline-block;font-size:11px;margin:6px 0 0;color:#dbdfc8}@media(max-width:700px){.has-minimap #stamp{display:none}}@media(max-height:450px){#world-map{padding:9px}#world-map h2{font-size:17px}#world-map .map-pause-note{margin:0 0 4px}#world-map .map-coordinates,#world-map .map-legend{margin-top:4px}}#debugpanel{top:142px}@media(max-width:700px){#stamp{display:none}#map-phase-note{top:46px!important;left:calc(50% + 30px)!important;width:300px;max-width:calc(100vw - 104px)!important}#debugpanel{top:160px}}html,body{margin:0;height:100%;overflow:hidden;background:#8fa7b8;font-family:system-ui,Segoe UI,Roboto,sans-serif;color:#fff;user-select:none;-webkit-user-select:none;touch-action:none}#app,#app canvas{position:fixed;inset:0;width:100%;height:100%;display:block}#loading{position:fixed;inset:0;display:grid;place-items:center;background:#1b2530;color:#cfd8e0;font-size:18px;letter-spacing:.08em;z-index:10;transition:opacity .5s}#loading.done{opacity:0;pointer-events:none}#hud{position:fixed;inset:0;pointer-events:none;z-index:5}.speedo{position:absolute;right:28px;bottom:22px;width:220px;height:140px;text-shadow:0 1px 6px rgba(0,0,0,.55)}.speedo svg{width:100%;height:auto;display:block}.speedo path{fill:none;stroke-width:10;stroke-linecap:round}.speedo .track{stroke:#ffffff38}.speedo .fill{stroke:#ffd24a;transition:stroke-dashoffset .08s linear}.speedo .readout{position:absolute;left:0;right:0;top:38px;text-align:center;line-height:1}.speedo #speed{font-size:52px;font-weight:700;font-variant-numeric:tabular-nums}.speedo small{display:block;font-size:13px;opacity:.8;margin-top:4px;letter-spacing:.12em}#gear{position:absolute;left:50%;bottom:0;transform:translate(-50%);font-size:20px;font-weight:700;padding:0 12px;border-radius:6px;background:#00000059}#gear[data-gear=R]{color:#ff7a6a}.hint{position:absolute;left:50%;bottom:14px;transform:translate(-50%);font-size:13px;padding:7px 14px;border-radius:999px;background:#0a101680;backdrop-filter:blur(4px);white-space:nowrap;opacity:.9}.topright{position:absolute;top:12px;right:14px;display:flex;gap:12px;align-items:center;font-size:13px;pointer-events:auto;text-shadow:0 1px 4px rgba(0,0,0,.6)}.topright select{background:#0a101699;color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:6px;padding:3px 6px;font-size:13px}#touch{position:fixed;inset:0;pointer-events:none;z-index:6}#touch .pad{position:absolute;bottom:24px;display:flex;gap:14px}#touch .pad.left{left:22px}#touch .pad.right{right:22px;bottom:150px;flex-direction:column}#touch button{pointer-events:auto;width:86px;height:86px;border-radius:50%;border:2px solid rgba(255,255,255,.5);background:#141e2873;color:#fff;font-size:16px;font-weight:700;touch-action:none}#touch button.on{background:#ffd24a8c}#touch .reset{position:absolute;left:22px;top:60px;width:48px;height:48px}@media(pointer:coarse){.hint{display:none}.speedo{right:16px;bottom:10px;transform:scale(.8);transform-origin:bottom right}}.topright button{background:#0a101699;color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:6px;padding:3px 10px;font-size:13px;cursor:pointer}.topright button:hover{background:#0a1016cc}#stamp{position:fixed;left:12px;top:10px;z-index:7;font-size:11px;line-height:1.35;padding:4px 9px;border-radius:6px;background:#963c0a9e;color:#fff;pointer-events:none;text-shadow:0 1px 3px rgba(0,0,0,.5);letter-spacing:.02em}#stamp b{letter-spacing:.06em}@media(max-width:700px){#stamp{top:46px;max-width:70vw;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#stamp br,#stamp .l2{display:none}.topright{font-size:12px;gap:8px}#touch .reset{top:116px}}#debugpanel{position:fixed;left:12px;top:58px;z-index:8;margin:0;padding:8px 10px;border-radius:8px;background:#080c12c7;color:#d8f0d0;font:12px/1.35 ui-monospace,Consolas,Courier New,monospace;pointer-events:none;white-space:pre;max-width:46ch}
 
