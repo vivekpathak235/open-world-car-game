@@ -8614,56 +8614,47 @@ setInterval(apply,1000)})();
 
 </script>
 <script>
-/* Mountain King - fullscreen on Android (auto-fullscreen-v2)
+/* Mountain King - fullscreen on first tap (auto-fullscreen-v3)
  *
- * Chrome checks user activation at the instant requestFullscreen is called and
- * drops the request if anything runs first. So the first statement of the
- * gesture handler is the bare call on documentElement: no options object (an
- * invalid enum there throws before the request is made), no await, no promise
- * chain, no timer. The promise is only handled after the call has been made.
+ * This is a direct port of the fullscreen code that already works on the
+ * player's own Android phone in the FPS game, not a new design:
  *
- * It is silent by design: no hint, no prompt, no on-screen text. The home-screen
- * install route (manifest + sw) is what opens the game with no address bar at
- * all, and that is offered by Chrome's own menu, not by the game.
+ *   - a capture-phase pointerdown listener on document, registered as early as
+ *     possible, passive
+ *   - no options object on requestFullscreen
+ *   - the call made synchronously as the first thing in the handler, with no
+ *     await, timer or promise chain ahead of it
+ *   - the webkit fallback
+ *   - a hard stop after three attempts
+ *   - a `nofs` query param that disables it
+ *   - and one more call from the play/start handler, right after the world
+ *     starts (here: the menu's play and free-roam buttons)
  *
- * Desktop is left alone. ?fullscreen=on / off forces either way for testing,
- * ?fsdebug=1 shows the live state so a phone can screenshot the reason.
+ * Nothing is shown to the player: no hint, no prompt, no text.
+ * ?fsdebug=1 shows the live state for diagnosis; it never appears otherwise.
  */
 (function mkAutoFullscreen () {
   'use strict';
 
   var S = window.__fullscreen = {
-    state: 'idle',        /* idle | requesting | fullscreen | refused | gave_up | exited | off */
+    state: 'idle',
     attempts: 0,
     entries: 0,
     orientation: null,
     lastError: null,
-    lastMessage: '',
-    enabled: null,
+    done: false
   };
 
-  var MAX_TRIES = 4;
-  var lastAt = 0;
+  var MAX_ATTEMPTS = 3;
+  var done = false;
+  var attempts = 0;
 
-  function forced () {
+  function nofs () {
     try {
-      var v = new URLSearchParams(location.search).get('fullscreen');
-      if (v === 'on') return true;
-      if (v === 'off') return false;
-    } catch (e) {}
-    return null;
-  }
-
-  function touchDevice () {
-    try {
-      return (navigator.maxTouchPoints > 0) ||
-             (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+      var q = new URLSearchParams(location.search);
+      return q.has('nofs') || q.get('fullscreen') === 'off';
     } catch (e) { return false; }
   }
-
-  var f = forced();
-  S.enabled = (f === null) ? touchDevice() : f;
-  if (!S.enabled) { S.state = 'off'; return; }
 
   function current () {
     return document.fullscreenElement || document.webkitFullscreenElement || null;
@@ -8681,55 +8672,62 @@ setInterval(apply,1000)})();
     } catch (err) { S.orientation = 'error:' + (err && err.name || ''); }
   }
 
-  function fail (err) {
-    S.lastError = (err && err.name) || 'refused';
-    S.lastMessage = (err && err.message) || '';
-    S.state = S.attempts >= MAX_TRIES ? 'gave_up' : 'refused';
-  }
-
-  function gesture () {
-    var now = Date.now();
-    if (now - lastAt < 400) return;          /* one attempt per tap */
-    if (current()) return;
-    if (S.state === 'gave_up') return;
-    if (S.attempts >= MAX_TRIES) { S.state = 'gave_up'; return; }
-
-    lastAt = now;
-    S.attempts++;
+  function goFullscreen () {
+    if (done || nofs() || attempts >= MAX_ATTEMPTS) return;
+    attempts++;
+    S.attempts = attempts;
     S.state = 'requesting';
-
-    var e = document.documentElement;
-    var fn = e.requestFullscreen || e.webkitRequestFullscreen || e.msRequestFullscreen;
-    if (!fn) {
-      S.lastError = 'unsupported';
-      S.state = 'gave_up';
-      return;
-    }
-
-    var p;
     try {
-      p = fn.call(e);                        /* synchronous, still inside the gesture */
-    } catch (err) { fail(err); return; }
-
-    if (!p || typeof p.then !== 'function') { S.state = 'pending'; return; }
-    p.then(function () {
-      S.state = 'fullscreen';
-      S.entries++;
-      S.attempts = 0;
-      lockLandscape();
-    }).catch(fail);
+      if (document.fullscreenElement || document.webkitFullscreenElement ||
+          !(document.fullscreenEnabled || document.webkitFullscreenEnabled)) {
+        done = true; S.done = true; S.state = 'unavailable'; return;
+      }
+      var el = document.documentElement;
+      var fn = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (!fn) { done = true; S.done = true; S.state = 'unsupported'; return; }
+      var r = fn.call(el);                        /* synchronous, inside the gesture */
+      if (r && typeof r.then === 'function') {
+        r.then(function () {
+          done = true;
+          S.done = true;
+          S.state = 'fullscreen';
+          S.entries++;
+          lockLandscape();
+        }, function (err) {
+          S.lastError = (err && err.name) || 'refused';
+          S.state = attempts >= MAX_ATTEMPTS ? 'gave_up' : 'refused';
+        });
+      } else {
+        done = true; S.done = true; S.state = 'fullscreen';
+      }
+    } catch (err) {
+      S.lastError = (err && err.name) || String(err);
+      S.state = attempts >= MAX_ATTEMPTS ? 'gave_up' : 'refused';
+    }
   }
 
-  ['pointerdown', 'touchend', 'click', 'keydown'].forEach(function (t) {
-    window.addEventListener(t, gesture, { capture: true, passive: true });
-  });
+  document.addEventListener('pointerdown', function () {
+    if (!done) goFullscreen();
+  }, { capture: true, passive: true });
+
+  /* one more call from the play handler, right after the world starts */
+  function hookStart () {
+    var ids = ['mk-play', 'mk-free', 'mk-resume'];
+    for (var i = 0; i < ids.length; i++) {
+      var b = document.getElementById(ids[i]);
+      if (b) b.addEventListener('pointerdown', function () { if (!done) goFullscreen(); }, { capture: true, passive: true });
+    }
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', hookStart);
+  } else { hookStart(); }
 
   ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (t) {
     document.addEventListener(t, function () {
       if (current()) {
         S.state = 'fullscreen';
+        S.done = true; done = true;
         if (!S.entries) S.entries++;
-        S.attempts = 0;
         lockLandscape();
       } else {
         S.state = 'exited';
@@ -8745,10 +8743,10 @@ setInterval(apply,1000)})();
         'font:11px/1.35 monospace;padding:6px 8px;border-radius:6px;max-width:92vw;white-space:pre-wrap;pointer-events:none';
       document.body.appendChild(d);
       setInterval(function () {
-        var on = !!(document.fullscreenElement || document.webkitFullscreenElement);
-        d.textContent = 'fs=' + (on ? 'ON' : 'off') + ' state=' + S.state + ' tries=' + S.attempts +
-          ' entries=' + S.entries + '\nlast=' + (S.lastError || '-') + ' ' + (S.lastMessage || '') +
-          '\norient=' + (S.orientation || '-') + ' touch=' + (S.enabled ? 'y' : 'n') +
+        var on = !!current();
+        d.textContent = 'fs=' + (on ? 'ON' : 'off') + ' state=' + S.state + ' tries=' + attempts +
+          ' entries=' + S.entries + '\nlast=' + (S.lastError || '-') +
+          '\nenabled=' + (document.fullscreenEnabled ? 'y' : 'n') +
           '\nstandalone=' + ((window.matchMedia && matchMedia('(display-mode: standalone)').matches) ? 'y' : 'n');
       }, 500);
     }
