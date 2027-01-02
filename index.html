@@ -7538,6 +7538,7 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
 
   var game = null, sky = null, sun = null, hemi = null, fog = null;
   var sunBase = 3, hemiBase = 1, envBase = 0.75, last = 0;
+  var roadMats = [];
   var curDay = 1;
 
   function find (g) {
@@ -7566,6 +7567,15 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
         } catch (e) { D.error = String((e && e.message) || e); }
       }
     } catch (e) { D.error = String((e && e.message) || e); }
+    if (!roadMats.length) {
+      try {
+        g.scene.traverse(function (o) {
+          if (!o.isMesh || !/road-surface/i.test(o.name || '')) return;
+          var ms = Array.isArray(o.material) ? o.material : [o.material];
+          for (var i = 0; i < ms.length; i++) if (ms[i] && ms[i].color && roadMats.indexOf(ms[i]) < 0) roadMats.push(ms[i]);
+        });
+      } catch (e) {}
+    }
     if (sun) sunBase = sun.intensity;
     if (hemi) hemiBase = hemi.intensity;
     return !!(sun && sky);
@@ -7619,6 +7629,14 @@ vWaterDepth=waterDepth;vWaterWorld=(modelMatrix*vec4(transformed,1.0)).xyz;vWate
       }
     } catch (e) {}
     try { if (window.__mkNightPatch) window.__mkNightPatch(game, 1 - day, dir); } catch (e) {}
+    /* road markings are the first thing to disappear at dusk: lift the road
+     * material only, never the buildings (measured on the live page) */
+    if (roadMats.length) {
+      var rk = 1 + 1.0 * (1 - day);
+      for (var ri = 0; ri < roadMats.length; ri++) {
+        try { roadMats[ri].color.setRGB(rk, rk, rk); } catch (e) {}
+      }
+    }
     if (fog && fog.color && fog.color.setRGB) {
       var fr = lerp(0.05, 0.81, day), fg = lerp(0.07, 0.88, day), fb = lerp(0.12, 0.91, day);
       if (dusk > 0.1) { fr = lerp(fr, 0.85, dusk * 0.6); fg = lerp(fg, 0.62, dusk * 0.6); fb = lerp(fb, 0.45, dusk * 0.6); }
